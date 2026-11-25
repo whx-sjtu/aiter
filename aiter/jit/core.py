@@ -883,15 +883,21 @@ class AITER_CONFIG:
         """Opt-in rows on top of the table get_config_file resolved: the rows
         of the CSVs in ``overlay`` (``os.pathsep``-separated, set through
         ``<env_name>_OVERLAY``) replace the rows of ``base_file`` with the same
-        shape key, and the rest are added. Without the variable nothing here
-        runs, so the resolved table is the one the merge wrote."""
+        shape key, and the rest are added. An entry without a directory names a
+        file in aiter/configs/model_configs/optin/. Without the variable nothing
+        here runs, so the resolved table is the one the merge wrote."""
         import tempfile
         from pathlib import Path
 
         import pandas as pd
 
         base = pd.read_csv(base_file, dtype=str, keep_default_na=False)
-        paths = [p for p in overlay.split(os.pathsep) if p.strip()]
+        optin = os.path.join(AITER_ROOT_DIR, "aiter", "configs", "model_configs", "optin")
+        paths = [
+            p if os.sep in p else os.path.join(optin, p)
+            for p in (q.strip() for q in overlay.split(os.pathsep))
+            if p
+        ]
         layers = [pd.read_csv(p, dtype=str, keep_default_na=False) for p in paths]
         for p, df in zip(paths, layers):
             extra = [c for c in df.columns if c not in base.columns]
