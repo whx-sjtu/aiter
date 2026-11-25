@@ -870,7 +870,87 @@ class AITER_CONFIG:
                 config_env_file, tuned_file_name, env_name
             )
             # print(f"get config file from environment ", config_file)
+        overlay = (os.getenv(f"{env_name}_OVERLAY") or "").strip()
+        if overlay:
+            config_file = self.apply_overlay(
+                config_file, overlay, tuned_file_name, env_name
+            )
         return config_file
+
+    def apply_overlay(
+        self, base_file: str, overlay: str, merge_name: str, env_name: str
+    ):
+        """Opt-in rows on top of the table get_config_file resolved: the rows
+        of the CSVs in ``overlay`` (``os.pathsep``-separated, set through
+        ``<env_name>_OVERLAY``) replace the rows of ``base_file`` with the same
+        shape key, and the rest are added. Without the variable nothing here
+        runs, so the resolved table is the one the merge wrote."""
+        import tempfile
+        from pathlib import Path
+
+        import pandas as pd
+
+        base = pd.read_csv(base_file, dtype=str, keep_default_na=False)
+        paths = [p for p in overlay.split(os.pathsep) if p.strip()]
+        layers = [pd.read_csv(p, dtype=str, keep_default_na=False) for p in paths]
+        for p, df in zip(paths, layers):
+            extra = [c for c in df.columns if c not in base.columns]
+            if extra:
+                raise ValueError(
+                    f"{env_name}_OVERLAY: {p} has columns {extra} that "
+                    f"{base_file} does not"
+                )
+        top = pd.concat(layers, ignore_index=True)
+        for c in base.columns:
+            if c not in top.columns:
+                top[c] = "0"
+        top = top[list(base.columns)]
+        keys = self._shape_dedup_keys(base, merge_name)
+        if not keys:
+            raise ValueError(
+                f"{env_name}_OVERLAY: no shape key for '{merge_name}', so overlay "
+                "rows cannot be matched to the rows they replace"
+            )
+
+        def norm(v):
+            s = str(v).strip()
+            try:
+                f = float(s)
+            except ValueError:
+                return s
+            return int(f) if f.is_integer() else f
+
+        def key_tuples(df):
+            return [
+                tuple(norm(v) for v in row)
+                for row in df[keys].itertuples(index=False, name=None)
+            ]
+
+        top_keys = key_tuples(top)
+        if len(set(top_keys)) != len(top_keys):
+            dups = sorted({k for k in top_keys if top_keys.count(k) > 1}, key=str)
+            raise ValueError(
+                f"{env_name}_OVERLAY: {len(dups)} shapes appear more than once "
+                f"in {paths}: {dups[:4]}"
+            )
+        top_set = set(top_keys)
+        keep = [k not in top_set for k in key_tuples(base)]
+        merged = pd.concat([base[keep], top], ignore_index=True)
+        logger.info(
+            f"{env_name}_OVERLAY: {len(top)} rows from {paths}, "
+            f"{len(base) - sum(keep)} of them replace rows of {base_file}"
+        )
+        config_path = Path(tempfile.gettempdir()) / "aiter_configs"
+        config_path.mkdir(parents=True, exist_ok=True)
+        new_file_path = str(config_path / f"{merge_name}_overlay.csv")
+        tmp_file_path = f"{new_file_path}.tmp"
+
+        def write_config():
+            merged.to_csv(tmp_file_path, index=False)
+            os.replace(tmp_file_path, new_file_path)
+
+        mp_lock(f"{new_file_path}.lock", write_config)
+        return new_file_path
 
 
 AITER_CONFIGS = AITER_CONFIG()
