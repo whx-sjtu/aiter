@@ -129,10 +129,8 @@ gfx950,256,16256,1536,128,False,torch.bfloat16,torch.bfloat16,False,False,hipbla
 gfx950,256,4992,1536,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,439609,0,111.696,,0.0,984.14,975.15
 gfx950,256,5120,1536,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,439609,0,112.266,,0.0,1004.25,990.05
 gfx950,256,5248,1536,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,440294,0,115.368,,0.0,1001.68,982.74
-gfx950,256,5376,1536,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,440294,0,117.223,,0.0,1009.87,986.2
 gfx950,256,7296,1536,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,440195,0,129.817,,0.0,1237.58,1147.99
 gfx950,256,7424,1536,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,440195,0,130.107,,0.0,1256.48,1162.56
-gfx950,256,7552,1536,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,440195,0,132.057,,0.0,1259.27,1162.27
 gfx950,256,7680,1536,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,440195,0,132.488,,0.0,1276.45,1175.3
 gfx950,256,8448,1536,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,440195,0,138.342,,0.0,1344.68,1222.21
 gfx950,256,8576,1536,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,440195,0,137.142,,0.0,1377.0,1249.15
