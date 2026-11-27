@@ -9,8 +9,15 @@ replayed CUDA graph (the per-call parity of the workspace), and padding rows pas
   python3 op_tests/test_flydsl_moe_route_sort.py   (summary table)    |    pytest -q op_tests/test_flydsl_moe_route_sort.py
 """
 
+import os
+
 import pytest
 import torch
+
+# The reference is the exact top-16: with AITER_FLYDSL_USE_HERD=1, biased_grouped_topk answers 64-128-row calls (the
+# default HERD window) with HERD's routes instead, which kimik3_route_sort does not compute. Read by aiter.ops.topk at
+# import, so set before any aiter import of this process.
+os.environ["AITER_FLYDSL_USE_HERD"] = "0"
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an AMD GPU")
 
@@ -28,9 +35,11 @@ def _inputs(m, dtype, seed, ties=False):
 
 
 def _reference(logits, bias, num_valid_rows=None):
+    import aiter.ops.topk as aiter_topk
     from aiter import biased_grouped_topk
     from aiter.fused_moe import moe_sorting
 
+    assert not aiter_topk._FLYDSL_USE_HERD, "the reference must be the exact top-16 (HERD off)"
     m = logits.shape[0]
     w = torch.empty(m, K, dtype=torch.float32, device="cuda")
     ids = torch.empty(m, K, dtype=torch.int32, device="cuda")

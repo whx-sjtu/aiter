@@ -5,6 +5,9 @@ block_m-32 opus MoE sort, bit for bit what ``biased_grouped_topk`` + ``fused_moe
 
 ``alloc_route_sort_outputs(M, device)`` gives the outputs at moe_sorting's sizes; ``kimik3_route_sort`` fills them.
 Supports 896 experts, top-16, one expert group, block_m 32, 1 <= M <= 256, gfx950 (wave64), bf16 or fp32 logits.
+It computes the exact top-16: where ``biased_grouped_topk`` would answer with HERD's routes instead
+(``AITER_FLYDSL_USE_HERD=1`` and AITER_FLYDSL_HERD_MIN_M <= M <= the HERD row bound, 64-128 rows in Kimi-K3's serving
+env), a caller that must match it keeps the two-step path.
 """
 
 import functools
