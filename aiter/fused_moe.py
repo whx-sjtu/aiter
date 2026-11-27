@@ -76,7 +76,10 @@ from aiter.presorted_moe import (  # noqa: F401  register_presorted_moe is publi
     bytes_overlap,
     drop_presort_after,
     drop_presort_on_error,
+    is_opus_presort,
     match_presorted_moe,
+    match_presorted_opus_moe,
+    opus_presort_moe_buf,
     pop_presorted_moe,
     presorted_moe_ignored,
     register_presorted_moe,
@@ -2354,7 +2357,7 @@ def _fused_moe_impl(
         metadata.run_1stage or metadata.full_impl is not None
     ):
         raise RuntimeError("_stage2_override requires a two-stage MoE config")
-    if presorted_aux and not metadata.output_aux:
+    if presorted_aux and not metadata.output_aux and not is_opus_presort(presorted_aux):
         presorted_moe_ignored("the selected MoE pipeline takes no BM=16 aux sort")
     asm_mode = AsmMoeMode(metadata.flat)
     if metadata.full_impl is not None:
@@ -2462,6 +2465,10 @@ def _fused_moe_impl(
     # refactored mixed_moe_gemm_2stage_common); keep the fused sort+quant on
     # the expanded-scale path only.
     fused_compact_scale = False
+    if is_opus_presort(presorted_aux) and (herd_topk or fused_sort_quant):
+        # Those paths sort inside their own launches (HERD's drop, the fused
+        # sort + quant); only the plain moe_sorting call below takes it.
+        presorted_moe_ignored("opus presort on a HERD or fused sort+quant call")
     if herd_topk:
         (
             sorted_ids,
@@ -2607,42 +2614,96 @@ def _fused_moe_impl(
             # The reducer overwrites the final output, including masked rows.
             # An empty buffer also suppresses the sort's EP zero-fill.
             sort_output = torch.empty((0, 0), dtype=dtype, device=topk_ids.device)
-        sorting_ret = moe_sorting(
-            topk_ids,
-            topk_weight,
-            global_E,
-            model_dim,
-            dtype,
-            block_size_M,
-            expert_mask,
-            num_local_tokens,
-            moe_sorting_dispatch_policy,
-            return_local_topk_ids=need_local_topk_ids,
-            accumulate=not runtime_stage2_reduce
-            and asm_mode is not AsmMoeMode.POST_REDUCE,
-            flat=asm_mode,
-            output=sort_output,
+        # A caller's plain sort (register_presorted_moe, layout "opus") stands
+        # in for this moe_sorting call when it was made for the same routing,
+        # block size and row count; local ids and FLAT inputs still sort here.
+        opus_presort = (
+            match_presorted_opus_moe(
+                presorted_aux,
+                topk_ids,
+                topk_weight,
+                block_m=block_size_M,
+                num_experts=global_E,
+                topk=topk,
+                expert_mask=expert_mask,
+                num_local_tokens=num_local_tokens,
+            )
+            if asm_mode.requires_host_sort
+            and asm_mode is not AsmMoeMode.POST_REDUCE
+            and not need_local_topk_ids
+            and is_opus_presort(presorted_aux)
+            else None
         )
-        if need_local_topk_ids:
-            (
-                sorted_ids,
-                sorted_weights,
-                sorted_expert_ids,
-                num_valid_ids,
-                moe_buf,
-                local_topk_ids,
-            ) = sorting_ret
-        else:
-            sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf = (
-                sorting_ret
+        if (
+            is_opus_presort(presorted_aux)
+            and opus_presort is None
+            and (
+                not asm_mode.requires_host_sort
+                or asm_mode is AsmMoeMode.POST_REDUCE
+                or need_local_topk_ids
+            )
+        ):
+            presorted_moe_ignored(
+                "opus presort on a FLAT, POST_REDUCE or local-ids call"
+            )
+        if opus_presort is not None:
+            sorted_ids = opus_presort["sorted_token_ids"]
+            sorted_weights = opus_presort["sorted_weights"]
+            sorted_expert_ids = opus_presort["sorted_expert_ids"]
+            num_valid_ids = opus_presort["num_valid_ids"]
+            moe_buf = opus_presort_moe_buf(
+                opus_presort,
+                M,
+                model_dim,
+                dtype,
+                topk_ids.device,
+                accumulate=not runtime_stage2_reduce,
+                output=sort_output,
             )
             local_topk_ids = None
-        if asm_mode is AsmMoeMode.POST_REDUCE:
-            moe_buf = (
-                output
-                if output is not None
-                else torch.empty((M, model_dim), dtype=dtype, device=topk_ids.device)
+        else:
+            sorting_ret = moe_sorting(
+                topk_ids,
+                topk_weight,
+                global_E,
+                model_dim,
+                dtype,
+                block_size_M,
+                expert_mask,
+                num_local_tokens,
+                moe_sorting_dispatch_policy,
+                return_local_topk_ids=need_local_topk_ids,
+                accumulate=not runtime_stage2_reduce
+                and asm_mode is not AsmMoeMode.POST_REDUCE,
+                flat=asm_mode,
+                output=sort_output,
             )
+            if need_local_topk_ids:
+                (
+                    sorted_ids,
+                    sorted_weights,
+                    sorted_expert_ids,
+                    num_valid_ids,
+                    moe_buf,
+                    local_topk_ids,
+                ) = sorting_ret
+            else:
+                (
+                    sorted_ids,
+                    sorted_weights,
+                    sorted_expert_ids,
+                    num_valid_ids,
+                    moe_buf,
+                ) = sorting_ret
+                local_topk_ids = None
+            if asm_mode is AsmMoeMode.POST_REDUCE:
+                moe_buf = (
+                    output
+                    if output is not None
+                    else torch.empty(
+                        (M, model_dim), dtype=dtype, device=topk_ids.device
+                    )
+                )
     _opus_a8w4.check_route_bucket_metadata(metadata, sorted_expert_ids, logger)
 
     if metadata.run_1stage:
@@ -3477,7 +3538,11 @@ _PADDED_M_TIERS = [32768, 131072]
 # Extra tuned-row tiers ("3072"): M in (p / 2, T] for a listed T below its power of two p looks
 # up the row tuned at token = T, which must exist. Empty: off. "3584" by default (K3.1 INT5).
 _EXTRA_M_TIERS = tuple(
-    sorted(int(t) for t in os.environ.get("AITER_MOE_EXTRA_M_TIERS", "3584").split(",") if t.strip())
+    sorted(
+        int(t)
+        for t in os.environ.get("AITER_MOE_EXTRA_M_TIERS", "3584").split(",")
+        if t.strip()
+    )
 )
 
 

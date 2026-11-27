@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""A caller's precomputed BM=16 MoE sort, handed to the next fused_moe call.
+"""A caller's precomputed MoE sort, handed to the next fused_moe call: the
+BM=16 aux sort, or (``layout="opus"``) a plain moe_sorting-layout sort.
 
 fused_moe, fhmoe and the comm-fused runtime all consume it, so it lives here
 rather than in fused_moe.py, which the other two can only import lazily.
@@ -84,6 +85,12 @@ def register_presorted_moe(aux: dict | None) -> None:
 
     Under torch.compile this call runs eagerly, so it stays ordered before the
     fused_moe that consumes it; a ``fullgraph=True`` compile rejects it instead.
+
+    ``aux["layout"] == "opus"`` registers a plain sort instead (no m_indices /
+    reverse_sorted, any block_m): it replaces the ``moe_sorting`` call of the
+    pipelines that take no aux sort, matched by ``match_presorted_opus_moe``
+    (e.g. ``aiter.ops.flydsl.moe_route_sort.kimik3_route_sort``, whose launch
+    also computes the routing).
     """
     _PRESORTED_MOE.aux = aux
 
@@ -126,6 +133,9 @@ def match_presorted_moe(
     """
     if not aux:
         return None
+    if is_opus_presort(aux):
+        presorted_moe_ignored("an opus presort on the BM=16 aux-sort pipeline")
+        return None
     if int(block_m) != PRESORTED_MOE_BLOCK_M:
         presorted_moe_ignored(f"block_m={block_m}")
         return None
@@ -164,6 +174,113 @@ def match_presorted_moe(
         presorted_moe_ignored("output overlaps the sort tensors")
         return None
     return aux
+
+
+def is_opus_presort(aux) -> bool:
+    """Whether ``aux`` is a plain (non-aux) sort in moe_sorting's own layout,
+    ``layout="opus"``, as opposed to the BM=16 aux sort above."""
+    return bool(aux) and aux.get("layout") == "opus"
+
+
+def opus_sort_capacity(M, topk, num_experts, block_m):
+    """(rows, blocks) moe_sorting allocates for a plain sort: every route plus
+    block_m - 1 pads for each expert, in whole blocks."""
+    rows = M * topk + num_experts * block_m - topk
+    blocks = (rows + block_m - 1) // block_m
+    return blocks * block_m, blocks
+
+
+def match_presorted_opus_moe(
+    aux,
+    topk_ids,
+    topk_weight,
+    *,
+    block_m,
+    num_experts,
+    topk,
+    expert_mask=None,
+    num_local_tokens=None,
+):
+    """Return ``aux`` if this plain (``layout="opus"``) sort can stand in for
+    the ``moe_sorting(topk_ids, topk_weight, num_experts, ..., block_m,
+    expert_mask, num_local_tokens)`` call fused_moe is about to make, else None.
+
+    ``aux`` holds sorted_token_ids, sorted_weights, sorted_expert_ids and
+    num_valid_ids in moe_sorting's layout and sizes (int32 / fp32, contiguous,
+    1-D, on topk_ids' device; ``opus_sort_capacity``), and the keys it was
+    computed for: topk_ids_ptr, topk_weights_ptr, M, block_m, num_experts, topk
+    and num_local_tokens_ptr (0: every row). Its sort must equal moe_sorting's
+    for those inputs bit for bit (the token word of a pad row included); the
+    caller vouches for that. Optional moe_buf / moe_buf_zeroed / moe_buf_ptr:
+    see ``register_presorted_moe``; fused_moe zeroes the buffer otherwise.
+    """
+    if not is_opus_presort(aux):
+        return None
+    if expert_mask is not None:
+        presorted_moe_ignored("opus presort with an expert_mask")
+        return None
+    nlt_ptr = 0 if num_local_tokens is None else num_local_tokens.data_ptr()
+    for key, expected in (
+        ("topk_ids_ptr", topk_ids.data_ptr()),
+        ("topk_weights_ptr", topk_weight.data_ptr()),
+        ("M", topk_ids.shape[0]),
+        ("block_m", block_m),
+        ("num_experts", num_experts),
+        ("topk", topk),
+        ("num_local_tokens_ptr", nlt_ptr),
+    ):
+        if key not in aux:
+            presorted_moe_ignored(f"opus presort without {key}")
+            return None
+        if int(aux[key]) != int(expected):
+            presorted_moe_ignored(f"opus presort: {key} does not match the call")
+            return None
+    rows, blocks = opus_sort_capacity(topk_ids.shape[0], topk, num_experts, block_m)
+    want = (
+        ("sorted_token_ids", dtypes.i32, rows),
+        ("sorted_weights", dtypes.fp32, rows),
+        ("sorted_expert_ids", dtypes.i32, blocks),
+        ("num_valid_ids", dtypes.i32, 2),
+    )
+    for key, dtype, n in want:
+        t = aux.get(key)
+        if (
+            not isinstance(t, torch.Tensor)
+            or t.ndim != 1
+            or t.dtype != dtype
+            or t.device != topk_ids.device
+            or not t.is_contiguous()
+            or t.numel() < n
+        ):
+            presorted_moe_ignored(f"opus presort: {key} breaks moe_sorting's layout")
+            return None
+    return aux
+
+
+def opus_presort_moe_buf(aux, M, model_dim, dtype, device, *, accumulate, output):
+    """The moe_buf a matched opus presort leaves the stages, as moe_sorting
+    would hand it: with ``accumulate``, ``output`` (else the presort's own
+    buffer, else a new one) zeroed -- skipped only when the presort says it
+    zeroed exactly that buffer in its launch; without, a (0, 0) placeholder."""
+    if not accumulate:
+        return torch.empty((0, 0), dtype=dtype, device=device)
+    buf = output
+    own = aux.get("moe_buf")
+    if buf is None and (
+        isinstance(own, torch.Tensor)
+        and tuple(own.shape) == (M, model_dim)
+        and own.dtype == dtype
+        and own.device == device
+        and own.is_contiguous()
+    ):
+        buf = own
+    if buf is None:
+        buf = torch.empty((M, model_dim), dtype=dtype, device=device)
+    if not (
+        aux.get("moe_buf_zeroed") and int(aux.get("moe_buf_ptr", 0)) == buf.data_ptr()
+    ):
+        buf.zero_()
+    return buf
 
 
 def _presorted_layout_ok(aux, topk_ids, topk, num_experts):

@@ -2163,6 +2163,127 @@ def test_presorted_moe_ignored_is_logged():
     aiter.logger.info("moe_2stage: presorted MoE ignored-registration log passed")
 
 
+def _opus_presort_stub(ids, weights, E, block_m=32, num_local_tokens=None):
+    """A ``layout="opus"`` registration sized like moe_sorting's plain sort
+    (contents unset: the matcher checks the layout only)."""
+    M, topk = ids.shape
+    rows, blocks = presorted_moe.opus_sort_capacity(M, topk, E, block_m)
+    i32 = dtypes.i32
+    return {
+        "layout": "opus",
+        "sorted_token_ids": torch.empty(rows, dtype=i32, device=ids.device),
+        "sorted_weights": torch.empty(rows, dtype=dtypes.fp32, device=ids.device),
+        "sorted_expert_ids": torch.empty(blocks, dtype=i32, device=ids.device),
+        "num_valid_ids": torch.empty(2, dtype=i32, device=ids.device),
+        "topk_ids_ptr": ids.data_ptr(),
+        "topk_weights_ptr": weights.data_ptr(),
+        "M": M,
+        "block_m": block_m,
+        "num_experts": E,
+        "topk": topk,
+        "num_local_tokens_ptr": (
+            0 if num_local_tokens is None else num_local_tokens.data_ptr()
+        ),
+    }
+
+
+def test_presorted_opus_moe_match():
+    """An opus (plain, block_m 32) registration stands in for moe_sorting only
+    for the call it was made for: same routing tensors, row count, block size,
+    experts, top-k and num_local_tokens tensor, no expert_mask, moe_sorting's
+    layout and sizes; the BM=16 aux matcher never takes it. No kernel launches.
+    """
+    M, E, topk = 132, 896, 16
+    ids = torch.zeros((M, topk), dtype=torch.int32)
+    weights = torch.zeros((M, topk))
+    nlt = torch.tensor([100], dtype=torch.int32)
+    match = presorted_moe.match_presorted_opus_moe
+    kw = {"block_m": 32, "num_experts": E, "topk": topk}
+
+    aux = _opus_presort_stub(ids, weights, E)
+    assert match(aux, ids, weights, **kw) is aux
+    aux_n = _opus_presort_stub(ids, weights, E, num_local_tokens=nlt)
+    assert match(aux_n, ids, weights, num_local_tokens=nlt, **kw) is aux_n
+    assert match(aux_n, ids, weights, **kw) is None, "row count not checked"
+    assert match(aux, ids, weights, num_local_tokens=nlt, **kw) is None
+    assert match(aux, ids, weights, block_m=16, num_experts=E, topk=topk) is None
+    assert match(aux, ids, weights, block_m=32, num_experts=E - 1, topk=topk) is None
+    mask = torch.ones(E, dtype=torch.int32)
+    assert match(aux, ids, weights, expert_mask=mask, **kw) is None
+    other = torch.zeros((M, topk), dtype=torch.int32)
+    assert match(aux, other, weights, **kw) is None, "routing tensor not checked"
+    for key, bad in (
+        ("sorted_token_ids", aux["sorted_token_ids"][:-1]),
+        ("sorted_weights", aux["sorted_weights"].to(torch.float16)),
+        ("sorted_expert_ids", aux["sorted_expert_ids"][:-1]),
+        ("num_valid_ids", aux["num_valid_ids"][:1]),
+    ):
+        assert match({**aux, key: bad}, ids, weights, **kw) is None, key
+    no_ptr = dict(aux)
+    del no_ptr["num_local_tokens_ptr"]
+    assert match(no_ptr, ids, weights, **kw) is None
+    # Not opus: this matcher declines; the BM=16 one declines an opus aux.
+    assert match(_presorted_aux_stub(ids, weights, E), ids, weights, **kw) is None
+    assert (
+        presorted_moe.match_presorted_moe(
+            _opus_presort_stub(ids, weights, E, block_m=16),
+            ids,
+            weights,
+            block_m=16,
+            num_experts=E,
+            topk=topk,
+        )
+        is None
+    )
+    # moe_sorting's own sizes (_moe_sorting_impl's arithmetic).
+    for m in (1, 126, 132, 252, 256):
+        padded = m * topk + E * 32 - topk
+        blocks = (padded + 31) // 32
+        assert presorted_moe.opus_sort_capacity(m, topk, E, 32) == (blocks * 32, blocks)
+    aiter.logger.info("moe_2stage: opus presort matcher passed")
+
+
+def test_presorted_opus_moe_buf():
+    """The moe_buf a matched opus presort leaves the stages: a (0, 0) placeholder
+    without accumulation; else the caller's output (zeroed unless the presort
+    zeroed exactly it), the presort's own buffer, or a new zeroed one."""
+    M, D, dt = 4, 8, dtypes.bf16
+    dev = torch.device("cpu")
+    buf_fn = presorted_moe.opus_presort_moe_buf
+
+    assert buf_fn({}, M, D, dt, dev, accumulate=False, output=None).shape == (0, 0)
+    out = torch.full((M, D), 7.0, dtype=dt)
+    got = buf_fn(
+        {"moe_buf_zeroed": True, "moe_buf_ptr": out.data_ptr()},
+        M,
+        D,
+        dt,
+        dev,
+        accumulate=True,
+        output=out,
+    )
+    assert got is out and bool((out == 7).all()), "a caller-zeroed output was zeroed"
+    got = buf_fn(
+        {"moe_buf_zeroed": True, "moe_buf_ptr": 1},
+        M,
+        D,
+        dt,
+        dev,
+        accumulate=True,
+        output=out,
+    )
+    assert got is out and not bool(out.any()), "an output the presort did not zero"
+    own = torch.full((M, D), 5.0, dtype=dt)
+    aux = {"moe_buf": own, "moe_buf_zeroed": True, "moe_buf_ptr": own.data_ptr()}
+    got = buf_fn(aux, M, D, dt, dev, accumulate=True, output=None)
+    assert got is own and bool((own == 5).all())
+    wrong = torch.full((M, D + 1), 5.0, dtype=dt)
+    aux = {"moe_buf": wrong, "moe_buf_zeroed": True, "moe_buf_ptr": wrong.data_ptr()}
+    got = buf_fn(aux, M, D, dt, dev, accumulate=True, output=None)
+    assert got is not wrong and got.shape == (M, D) and not bool(got.any())
+    aiter.logger.info("moe_2stage: opus presort moe_buf passed")
+
+
 # Module scope: registering the op again in the same process raises.
 _CONSUMED_PRESORT_LAYERS = []
 
@@ -3135,6 +3256,8 @@ else:
     test_presorted_moe_masked_call()
     test_presorted_moe_layout_mismatch()
     test_presorted_moe_ignored_is_logged()
+    test_presorted_opus_moe_match()
+    test_presorted_opus_moe_buf()
     test_presorted_moe_compile_order()
     # The hook test quantizes E=896 weights and times three candidates; skip it
     # for an explicit CLI quant sweep, like the tuned-CSV validation above.
