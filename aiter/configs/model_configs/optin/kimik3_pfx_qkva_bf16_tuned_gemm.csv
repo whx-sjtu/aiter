@@ -1,0 +1,16 @@
+gfx,cu_num,M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle,libtype,solidx,splitK,us,kernelName,err_ratio,tflops,bw
+gfx950,256,544,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441298,0,35.3,,0.0,501.95,1213.66
+gfx950,256,576,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441298,0,36.057,,0.0,520.31,1204.92
+gfx950,256,608,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441298,0,37.296,,0.0,530.98,1181.1
+gfx950,256,640,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441298,0,38.072,,0.0,547.53,1172.9
+gfx950,256,672,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441356,0,38.575,,0.0,567.41,1173.27
+gfx950,256,704,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441356,0,39.639,,0.0,578.47,1157.01
+gfx950,256,736,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441356,0,40.757,,0.0,588.18,1140.1
+gfx950,256,768,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441305,0,39.228,,0.0,637.67,1199.93
+gfx950,256,800,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441305,0,41.268,,0.0,631.41,1155.25
+gfx950,256,832,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441305,0,41.647,,0.0,650.7,1159.27
+gfx950,256,864,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441305,0,43.209,,0.0,651.29,1131.33
+gfx950,256,896,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441356,0,43.474,,0.0,671.29,1138.32
+gfx950,256,928,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441356,0,43.986,,0.0,687.18,1138.82
+gfx950,256,960,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441356,0,44.489,,0.0,702.84,1139.52
+gfx950,256,992,2272,7168,False,torch.bfloat16,torch.bfloat16,False,False,hipblaslt,441356,0,45.306,,0.0,713.17,1132.31
