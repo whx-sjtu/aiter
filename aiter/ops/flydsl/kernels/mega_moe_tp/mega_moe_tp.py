@@ -1164,7 +1164,9 @@ class MegaMoeTPEngine:
         self.arena.barrier()
         self._armed.add(self._key(cfg))
 
-    def _launch_args(self, m, cfg, y, x, ids, tw, tail=None):
+    def _launch_args(self, m, cfg, y, x, ids, tw, tail=None, xstride=0, mvalid=0):
+        """xstride: x's row stride in elements (0: H); mvalid: (ar) the valid global rows
+        of the tp * m (0: all; the others zero and unrouted in the kernel)"""
         peers = [int(b) for b in self.arena.base_ptrs] + [0] * (MAX_TP - self.tp)
 
         def ptr(t):
@@ -1199,6 +1201,8 @@ class MegaMoeTPEngine:
             *(ptr(t) for t in (tail or (None, None, None))),
             self._qall.offset,
             self._sall.offset,
+            xstride,
+            mvalid,
             cfg.nc or self.n_cta,
         )
 
@@ -1230,16 +1234,38 @@ class MegaMoeTPEngine:
         out: torch.Tensor | None = None,
         tail=None,
         bf16: bool = False,
+        uneven: bool = False,
     ):
-        m = self._local_tokens(x_local, topk_weights, topk_ids)
-        rows = m * self.tp if self.ar else m
+        """uneven (ar, small-M batches): x / topk of any M rows (not only a multiple of
+        tp): the kernel takes the M valid rows (the rest of the tp * ceil(M / tp) zero and
+        unrouted: no pad copies) -> y [M, H]. Small-M batches also take x with any row
+        stride (unit column stride) without a copy."""
+        m = self._local_tokens(x_local, topk_weights, topk_ids, uneven=uneven)
+        M = int(x_local.shape[0]) if x_local.dim() == 2 else 0
+        full = m * self.tp if self.ar else m
+        rows = M if self.ar and uneven else full
         self._check_out(out, rows)
         if m == 0:
             return x_local.new_empty((0, self.H)) if out is None else out
-        x = x_local.contiguous()
+        cfg = self.config(m)
+        part = self.ar and rows != full
+        if part and (not cfg.sm or tail is not None):
+            raise ValueError(
+                f"{rows} rows are not a multiple of tp={self.tp}: only small-M batches "
+                "take them unpadded (MegaMoeTP.forward pads the others)"
+            )
+        strided = (
+            cfg.sm
+            and tail is None
+            and x_local.dim() == 2
+            and x_local.stride(1) == 1
+            and x_local.stride(0) >= self.H
+        )
+        x = x_local if strided else x_local.contiguous()
+        xstride = int(x.stride(0)) if strided else 0
+        mvalid = rows if part else 0
         ids = topk_ids.to(torch.int32).contiguous()
         tw = topk_weights.to(torch.float32).contiguous()
-        cfg = self.config(m)
         if tail is not None:
             if not self.tail_ok(m):
                 raise ValueError(
@@ -1253,11 +1279,24 @@ class MegaMoeTPEngine:
             self._check_tail(tail, m)
             cfg = dataclasses.replace(self.tail_config(m), tn=2 if bf16 else 1)
         local_y = not self.ar or self._arll(cfg) or self._ag8(cfg)
-        y = out if out is not None and local_y else self.y
+        # (part: the kernel writes tp * m rows, out holds M: self.y, then a copy)
+        y = out if out is not None and local_y and not part else self.y
         tptr = tuple(t.data_ptr() for t in tail) if tail is not None else ()
-        key = (m, x.data_ptr(), ids.data_ptr(), tw.data_ptr(), y.data_ptr(), cfg, tptr)
+        key = (
+            m,
+            x.data_ptr(),
+            ids.data_ptr(),
+            tw.data_ptr(),
+            y.data_ptr(),
+            cfg,
+            tptr,
+            xstride,
+            mvalid,
+        )
         if self._args[0] != key:
-            args = self._launch_args(m, cfg, y, x, ids, tw, tail)
+            args = self._launch_args(
+                m, cfg, y, x, ids, tw, tail, xstride=xstride, mvalid=mvalid
+            )
             self._args = (key, (args, x, ids, tw))
         self._arm(cfg, m)
         _run_compiled(
@@ -1268,6 +1307,8 @@ class MegaMoeTPEngine:
         if not local_y:
             y = self._yall.local[:rows]
             return y if out is None else out.copy_(y)
+        if part:
+            return y[:rows] if out is None else out.copy_(y[:rows])
         y = y[:rows] if out is None else out
         if tail is not None:
             T_ = m * self.tp

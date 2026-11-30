@@ -531,6 +531,9 @@ def kernel_config(
     # (small-M) the G2 rest in two column phases, the first G2C RS column chunks of every
     # row chunk first: their push / RS starts while the rest computes (smallm.py G2C; 0: off)
     G2C = int(g2c) if SM and 0 < g2c < NCK else 0
+    # (small-M ar: the routing is the local input) the routes' register loads in the kernel
+    # prologue, before the activation quant (their latency under it), not in compute_units
+    RHOIST = bool(SM and ar and not MLL)
     # the exported GEMM1 intermediate's bytes per route row (xg)
     # (per plane: IPB)
     IPB = I if a8 else I // 2

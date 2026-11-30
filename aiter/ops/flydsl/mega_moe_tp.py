@@ -456,7 +456,10 @@ class MegaMoeTP:
         M, tp = x_local.shape[0], self.cfg.world_size
         if self.cfg.comm_mode == "ar" and M % tp and x_local.dim() == 2:
             # (ar: the replicated batch in equal parts per rank) the rows up to a multiple
-            # of tp: zero, no route; their outputs dropped
+            # of tp: zero, no route; their outputs dropped. Small-M batches: in the kernel
+            # (m_valid), no copies; the others padded here
+            if tail is None and eng.config(-(-M // tp)).sm:
+                return eng(x_local, topk_weights, topk_ids, out, uneven=True)
             x, tw, ids = self._ar_pad(x_local, topk_weights, topk_ids)
             eng._check_out(out, M)
             y = eng(x, tw, ids)[:M]

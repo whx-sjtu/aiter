@@ -210,6 +210,7 @@ def compile_mega_moe_tp(
     (TNL,) = kc.get("TNL")
     _drop_stale, _dyn_zero, fin_key = kc.get("_drop_stale _dyn_zero fin_key")
     (sm_zero_next,) = kc.get("sm_zero_next")
+    _stale_dropped, route_regs = kc.get("_stale_dropped route_regs")
     fin_owned, fin_split, finish = kc.get("fin_owned fin_split finish")
     init_lds, layout_tag, lb_finish = kc.get("init_lds layout_tag lb_finish")
     lb_g2_prefetch, name, peer_rs = kc.get("lb_g2_prefetch name peer_rs")
@@ -497,6 +498,8 @@ def compile_mega_moe_tp(
         tn_w: fx.Int64,
         off_qall: fx.Int64,
         off_sall: fx.Int64,
+        x_stride: fx.Int32,
+        m_valid: fx.Int32,
     ):
         a = dict(locals())
         tid = fx.Int32(gpu.thread_id("x"))
@@ -508,6 +511,13 @@ def compile_mega_moe_tp(
         for j in range_constexpr(1, MAX_TP):
             mine = (rank == i32(j)).select(peers[j], mine)
         a.update(peer=peers, mine=fx.Int64(mine), ttot=tp * m)
+        # x rows x_stride elements apart (0: H); ar: m_valid global rows of the tp * m (0:
+        # all) -- the rest read as 0 rows and unrouted (no pad copies for a batch that is not
+        # a multiple of tp)
+        mv = (m_valid > i32(0)).select(fx.min(m_valid, tp * m), tp * m)
+        a["xstr"] = (x_stride > i32(0)).select(x_stride, i32(H))
+        a["xrows"] = mv if ar else m
+        a["nv"] = (mv if ar else tp * m) * i32(TOPK)
         tr(tid, 0)
         _dyn_zero(L, tid)
         init_lds(L, tid, a)
@@ -533,6 +543,11 @@ def compile_mega_moe_tp(
                 else:
                     _ag_send_meta(tid % i32(64), a)
         tr(tid, 1)
+        if const_expr(kc.RHOIST):
+            # (small-M ar: the routing is the local input) the routes' loads issued before
+            # the quant, their latency under it (compute_units then skips them)
+            _stale_dropped(tid, a)
+            a["rregs"] = route_regs(tid, a)
         quant_chunks(L, tid, NTT, a, i32(0), i32(NCHA))
         gpu.barrier()
         tr(tid, 2)
@@ -607,6 +622,8 @@ def compile_mega_moe_tp(
         tn_w: fx.Int64,
         off_qall: fx.Int64,
         off_sall: fx.Int64,
+        x_stride: fx.Int32,
+        m_valid: fx.Int32,
         i32_grid: fx.Int32,
         stream: fx.Stream,
     ):

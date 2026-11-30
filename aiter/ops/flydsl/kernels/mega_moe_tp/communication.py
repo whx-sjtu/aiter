@@ -382,14 +382,16 @@ def build_communication(kc: KernelCtx) -> dict:
         per = ceildiv(n, nblk)
         lo = i32(gpu.block_id("x")) * per
         hi = fx.min(lo + per, n)
-        rid = rsrc(a["ids"], n * i32(16 if MLL else 4))
+        # (ar: the routes past a["nv"] -- the pad rows' -- count as masked, not read)
+        nv = n if MLL else a["nv"]
+        rid = rsrc(a["ids"], nv * i32(16 if MLL else 4))
         if const_expr(MLL):
             spin0(L, lane, L_CTL + C_RLAND * 4, i32(1))
         for b_ in range(lo + i32(w0 * 64), hi, i32(nw * 64)):
             i = i32(b_) + lane
-            off = fx.min(i, n - i32(1)) * i32(16 if MLL else 4)
+            off = fx.min(i, fx.max(nv, i32(1)) - i32(1)) * i32(16 if MLL else 4)
             e = fx.Int32(bld(rid, off, 0, T.i32, AUX_SC1))
-            bal = fx.Int64(rocdl.ballot(T.i64, (i < hi) & masked(e)))
+            bal = fx.Int64(rocdl.ballot(T.i64, (i < hi) & ((i >= nv) | masked(e))))
             if bal != 0:
                 for j_ in range(i32(0), i32(64), i32(1)):
                     j = i32(j_)
@@ -1162,13 +1164,14 @@ def build_communication(kc: KernelCtx) -> dict:
         cnt = split.select(live.select(ceildiv(i32(NCHA) - s, S), i32(0)), i32(NCHA))
         return row0, nblk, nrows, qb, qs, cnt
 
-    def _row32(rs, row, g, aux):
+    def _row32(rs, row, g, aux, stride=None):
         f = []
+        rstr = i32(H) if stride is None else stride
         for v in range_constexpr(4):
             f += bf16x8_to_f32(
                 bld(
                     rs,
-                    ((row * i32(H)) + g * i32(32) + i32(v * 8)) * i32(2),
+                    ((row * rstr) + g * i32(32) + i32(v * 8)) * i32(2),
                     0,
                     V4I,
                     aux,
@@ -1177,14 +1180,22 @@ def build_communication(kc: KernelCtx) -> dict:
         return f
 
     def ag_row_vals(a, rxl, i, g):
-        return _row32(rxl, (_agrank(a) * _agm(a) if ar else i32(0)) + i, g, 0)
+        # (x rows a["xstr"] elements apart; rows past a["xrows"] read as 0: rxl's bound)
+        row = (_agrank(a) * _agm(a) if ar else i32(0)) + i
+        return _row32(rxl, row, g, 0, a["xstr"])
+
+    def x_rsrc(a):
+        """the input rows (x: a["xrows"] rows, a["xstr"] elements apart; the loads past them
+        return 0 -- ar: the pad rows of a batch that is not a multiple of tp)"""
+        n = fx.max(a["xrows"], i32(1))
+        return rsrc(a["x"], ((n - i32(1)) * a["xstr"] + i32(H)) * i32(2))
 
     @flyc.jit
     def quant_chunks(L, t0, stride, a, k_lo, k_hi):
         row0, stride_r, nrows, qb, qstep, cnt = ag_rows(a)
         k_hi = fx.min(k_hi, cnt)
         nk = fx.max(k_hi - k_lo, i32(0))
-        rxl = rsrc(a["x"], (a["ttot"] if ar else a["m"]) * i32(H * 2))
+        rxl = x_rsrc(a)
         for q_ in range(t0, nrows * nk * i32(8), i32(stride)):
             q = i32(q_)
             r = q // (nk * i32(8))
@@ -1514,17 +1525,20 @@ def build_communication(kc: KernelCtx) -> dict:
                 idx = tid + i32(k * NT)
                 out.append((idx, fx.Int32(pks[k][0]), fx.Int32(pks[k][2]), idx < n))
         else:
-            rid = rsrc(a["ids"], n * i32(4))
-            rtw = rsrc(a["tw"], n * i32(4))
+            # (ar: the routes of the a["nv"] valid rows' only; the pad rows' are not live)
+            nv = a["nv"]
+            rid = rsrc(a["ids"], nv * i32(4))
+            rtw = rsrc(a["tw"], nv * i32(4))
+            nvc = fx.max(nv, i32(1)) - i32(1)
             for k in range_constexpr(RIT):
                 idx = tid + i32(k * NT)
-                off = fx.min(idx, nc) * i32(4)
+                off = fx.min(idx, nvc) * i32(4)
                 out.append(
                     (
                         idx,
                         fx.Int32(bld(rid, off, 0, T.i32, 0)),
                         fx.Int32(bld(rtw, off, 0, T.i32, 0)),
-                        idx < n,
+                        idx < nv,
                     )
                 )
         return out

@@ -219,8 +219,9 @@ def build_schedule(kc: KernelCtx) -> dict:
             cbar(L, tid)  # (wave 0 polled the routing flags)
         # (the first launch: the XCD's stale L2 lines dropped before any cached read of the
         # routing -- route_regs reads it with aux 0)
-        _stale_dropped(tid, a)
-        if const_expr(not lb):
+        if const_expr(not kc.RHOIST):  # (RHOIST: both in the kernel's prologue)
+            _stale_dropped(tid, a)
+        if const_expr(not lb and not kc.RHOIST):
             # the dynamic schedule's routes in registers (MLL: the meta wait)
             a["rregs"] = route_regs(tid, a)
         if const_expr(ar and not DLL):

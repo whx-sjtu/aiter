@@ -224,10 +224,12 @@ def build_smallm(kc: KernelCtx) -> dict:
 
     @flyc.jit
     def sm_units(L, tid, a):
-        """(after the chunk table, tid 0) this CTA's G1 inter blocks as unit records (chunk
-        entry, i0, icnt, chunk); its G2 runs come later (sm_g2_runs, off the G1 start)
+        """(after the chunk table, wave 0) this CTA's G1 inter blocks as unit records (chunk
+        entry, i0, icnt, chunk), lane k record k (each depends on k only: the records in
+        parallel, not one lane's serial loop); its G2 runs come later (sm_g2_runs, off the
+        G1 start)
         """
-        if tid == i32(0):
+        if tid < i32(64):
             nun = lds_ld_i32(L, L_CTL + C_NCH * 4)
             last = lds_ld_i32(L, L_DCH + fx.max(nun - i32(1), i32(0)) * i32(4))
             ce_l = last.shrui(i32(16)) & i32(0xFF)
@@ -245,8 +247,8 @@ def build_smallm(kc: KernelCtx) -> dict:
                 g.nc,
                 g.n,
             )
-            for k_ in range(i32(0), fx.min(n, i32(UL_MAX)), i32(1)):
-                k = i32(k_)
+            k = i32(tid)
+            if k < fx.min(n, i32(UL_MAX)):
                 xtra = k >= nc  # (cont) the remainder block
                 u = cont.select(q * C + x - (C - r), x + k * C)
                 # (hb) this CTA's half block (its last unit): half p % 2 of block
@@ -285,10 +287,12 @@ def build_smallm(kc: KernelCtx) -> dict:
                 lds_st(L, ul + i32(8), hcnt)
                 # (the A loader reads the K piece from here too)
                 lds_st(L, ul + i32(12), j | (pc << i32(16)) | (skf << i32(24)))
-            lds_st(L, L_CTL + C_UNIT * 4, i32(0))
-            lds_st(L, L_CTL + (C_UNIT + 1) * 4, fx.min(n, i32(UL_MAX)))
-            lds_st(L, L_CTL + C_SMK * 4, i32(-1))
-            lds_st_rel(L, L_CTL + C_PLAN * 4, i32(1))
+            # (after every lane's records: the wave's LDS stores land in order)
+            if tid == i32(0):
+                lds_st(L, L_CTL + C_UNIT * 4, i32(0))
+                lds_st(L, L_CTL + (C_UNIT + 1) * 4, fx.min(n, i32(UL_MAX)))
+                lds_st(L, L_CTL + C_SMK * 4, i32(-1))
+                lds_st_rel(L, L_CTL + C_PLAN * 4, i32(1))
 
     @flyc.jit
     def sm_g2_runs(L, tid, a):
