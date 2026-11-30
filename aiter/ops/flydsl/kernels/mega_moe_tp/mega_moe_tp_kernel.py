@@ -750,7 +750,10 @@ def compile_bigm_kernel(
     # topk sum: token pipeline depth (0: ZQ, a batch: every load first). bf16 route rows of many
     # routes (GLM-5: 9 x 6144): a batch's topk-sum loads alone take the register file (512 VGPRs
     # + scratch spills): pipelined instead
-    RQD = int(bool(R8) or K1 * PIT > 16)
+    # AITER_BIGM_RQD (tuned per plan): the depth explicitly, 0 every load first (Kimi K3.1: the
+    # topk sum is latency bound at depth 1 -- 16 route rows x 2 row iterations a token)
+    RQD = int(_opt("AITER_BIGM_RQD", str(int(bool(R8) or K1 * PIT > 16))))
+    assert 0 <= RQD <= ZQ, f"big-M: AITER_BIGM_RQD {RQD} not in 0..{ZQ}"
     # puts per chunk and queue; no q gather without the tail or with the local tail (own rows'
     # q only); the y gather (tailq 3): bf16 rows on QQ, no scales
     PPC = {QE: NSB, QQ: NSB, QS: NSB, QX: NSBA, QXS: NSBA, QID: 2 * NSBA}
