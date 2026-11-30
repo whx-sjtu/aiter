@@ -91,22 +91,25 @@ def _compile_puts(tp: int):
                         n = (n < piece).select(n, piece)
                         put_ptr(dc, lane, d0 + off, s0 + off, n, i32(QUEUE))
 
+    # (the launcher's annotations type the host values: an unannotated Python int is lowered
+    # as Int32 -- the 64-bit addresses would be truncated; communication.compile_signal_read
+    # annotates its launcher the same way)
     @flyc.jit
     def launch(
-        dc,
-        p0,
-        p1,
-        p2,
-        p3,
-        p4,
-        p5,
-        p6,
-        p7,
-        src,
-        dst_off,
-        peer_bytes,
-        piece,
-        rank,
+        dc: fx.Int64,
+        p0: fx.Int64,
+        p1: fx.Int64,
+        p2: fx.Int64,
+        p3: fx.Int64,
+        p4: fx.Int64,
+        p5: fx.Int64,
+        p6: fx.Int64,
+        p7: fx.Int64,
+        src: fx.Int64,
+        dst_off: fx.Int64,
+        peer_bytes: fx.Int64,
+        piece: fx.Int64,
+        rank: fx.Int32,
         stream: fx.Stream,
     ):
         kernel(
@@ -139,7 +142,9 @@ def _compile_wait(tp: int):
                     g_st_sys(err, i32(1))
 
     @flyc.jit
-    def launch(dc, target, rank, err, stream: fx.Stream):
+    def launch(
+        dc: fx.Int64, target: fx.Int32, rank: fx.Int32, err: fx.Int64, stream: fx.Stream
+    ):
         kernel(dc, target, rank, err).launch(
             grid=(1, 1, 1), block=(64, 1, 1), stream=stream
         )
