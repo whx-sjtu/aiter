@@ -159,6 +159,7 @@ def compile_mega_moe_tp(
     alq: bool = False,
     sh8: bool = False,
     g2d: int = 0,
+    g2c: int = 0,
 ):
     """Build the launcher of one (shape, variant) instance; LaunchCfg (host) picks them.
 
@@ -191,6 +192,8 @@ def compile_mega_moe_tp(
         (no activation all-gather).
     sh8: (sm) the last expert's weights are MXFP8 (the w1h / w1hs / w2h / w2hs arguments).
     g2d: (sm) the last g2d / 16 of the G2 rest claimed at run time (smallm.py G2D).
+    g2c: (sm) the G2 rest in two column phases, the first g2c RS column chunks first; their
+        push / reduce starts during the second phase (smallm.py G2C).
     """
     kc = kernel_config(**locals())
     kc.add(build_communication(kc))

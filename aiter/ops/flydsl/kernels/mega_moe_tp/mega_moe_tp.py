@@ -98,6 +98,8 @@ class LaunchCfg:
     alq: bool = False
     # (small-M) sixteenths of the G2 rest claimed at run time (smallm.py G2D; 0: static)
     g2d: int = 0
+    # (small-M) RS column chunks of the first G2 column phase (smallm.py G2C; 0: one phase)
+    g2c: int = 0
 
 
 # --- intra-node symmetric memory (hipIpc, via ipc_heap) ---------------
@@ -274,7 +276,7 @@ class MegaMoeTPLDSError(ValueError):
 # the tuned launch-config fields of a batch (configs/mega_moe_tp_tuned.csv)
 _TUNED_FIELDS = ("mt", "npp", "q", "pf", "lp", "ll", "llr")
 # the small-M tuned launch fields (aiter/configs/mega_moe_tp_sm_tuned.csv)
-_SM_TUNED_FIELDS = ("mt", "nc", "ar2", "nsk", "xd", "sm", "g2d")
+_SM_TUNED_FIELDS = ("mt", "nc", "ar2", "nsk", "xd", "sm", "g2d", "g2c")
 
 
 def _mt_table(spec) -> tuple[int, list[tuple[int, int]]]:
@@ -824,6 +826,13 @@ class MegaMoeTPEngine:
         # g2d; 0: every G2 share placed statically)
         return max(0, min(15, int(self._sm_tuned(tot).get("g2d", 0))))
 
+    def _sm_g2c(self, tot: int) -> int:
+        # (small-M) the first G2 column phase's RS column chunks (tuned field g2c; 0 or
+        # >= the chunks: one phase)
+        nck = mega_moe_tp_consts(self.H, self.I, 1, 1)["NCK"]
+        g2c = int(self._sm_tuned(tot).get("g2c", 0))
+        return g2c if 0 < g2c < nck else 0
+
     def _sm_ar2(self, tot: int) -> bool:
         if not self.ar:
             return False
@@ -887,6 +896,7 @@ class MegaMoeTPEngine:
                     xd=self._sm_xd(tot),
                     alq=self._sm_alq(tot),
                     g2d=self._sm_g2d(tot),
+                    g2c=self._sm_g2c(tot),
                 )
                 # (two-shot all-reduce: CTA b waits for the y flags of local row b; a grid
                 # smaller than the local rows would leave rows unwaited: every CU then)
@@ -1017,6 +1027,7 @@ class MegaMoeTPEngine:
                 alq=cfg.alq,
                 sh8=self.sh8,
                 g2d=cfg.g2d,
+                g2c=cfg.g2c,
             )
             self._launchers[self._key(cfg)] = fn
         return fn

@@ -26,6 +26,13 @@ bytes per CTA even:
       (HBM / XCD variance, ~10 % of the G1 time) take less of it, so the last G2 ends
       sooner. A helper wave claims (guided: remaining / 2 CTAs, at least G2DK groups) one
       claim ahead of the compute waves (LDS C_SMQ*), the device atomic off their path.
+      G2C (g2c > 0, launches without split-K): the rest in two column phases -- every row
+      chunk's first G2C RS column chunks (phase A), then the others (phase B), each phase
+      split evenly over the CTAs (a CTA's two ranges cover about the same row chunks: one
+      more import / GEMM2 prologue per chunk). A CTA flags C_SMPA after its phase-A shares;
+      its push waves whose items are phase-A columns wake on it (not C_CDONE), so the
+      phase-A push / reduce-scatter / second shot run under phase B's GEMM2 and only
+      phase B's are left after the last G2 (the G2D pool then comes out of phase B).
 """
 
 from __future__ import annotations
@@ -58,6 +65,7 @@ from .mega_moe_tp_config import (
     C_DYNP,
     C_NCH,
     C_PLAN,
+    C_SMPA,
     C_UL,
     C_UNIT,
     C_UROWS,
@@ -95,6 +103,9 @@ C_JSH = 69
 # the compute waves asked for; the pool's first / end group
 C_SMQS, C_SMQT, C_SMQH, C_SMQW = 76, 77, 78, 79
 C_SMPB, C_SMPE = 81, 82
+# (G2C; LB-only slots too) 1: the column phases run (else the rest as one range); the
+# second phase's range; the phases' first-segment offsets (groups) and first segment
+C_SMPH, C_SMB0, C_SMB1, C_SMOA, C_SMOB, C_SMGS = 83, 84, 85, 86, 87, 88
 # (G2D) the smallest claim (column groups) and the last static GEMM2 call from which on
 # (at most this many groups) the first claim is asked for before it, not after
 G2DK, G2DW = 2, 4
@@ -139,6 +150,11 @@ def build_smallm(kc: KernelCtx) -> dict:
     # (G2D) sixteenths of the rest claimed at run time (0: all static)
     (G2D,) = kc.get("G2D")
     assert 0 <= G2D < 16
+    # (G2C) phase A: the first G2C column chunks of a row chunk (GA run-1 groups), B the rest
+    (G2C,) = kc.get("G2C")
+    NUR = NCK * RGU  # run-1 groups per segment
+    GA = G2C * RGU
+    GB = NUR - GA
 
     # (debug) the phase trace's small-M slots (common.make_trace)
     tr = make_trace()
@@ -311,18 +327,53 @@ def build_smallm(kc: KernelCtx) -> dict:
             th = sh + bh + (xh < xr).select(i32(1), i32(0))
             # (G2G: the rest in groups, GPC per share: the last ones' finer spread)
             rest = (ng2 - e1 - eh) * i32(RGU)
+            R0 = (e1 + eh) * i32(RGU)
+            pb = R0 + rest
             if const_expr(G2D):
                 # (the pool: the rest's last groups, claimed at run time; sm_g2_claims)
                 pool = rest * i32(G2D) // i32(16)
                 rest = rest - pool
-                lds_st(L, L_CTL + C_SMPB * 4, (e1 + eh) * i32(RGU) + rest)
-                lds_st(L, L_CTL + C_SMPE * 4, ng2 * i32(RGU))
+                pb = R0 + rest
             b2 = rest // C
             x2 = rest - b2 * C
             # (the remainder shares first to the CTAs without the early remainder)
             xo = hb.select((x - x1 + C) % C, x)
-            s2 = (e1 + eh) * i32(RGU) + xo * b2 + fx.min(xo, x2)
+            s2 = R0 + xo * b2 + fx.min(xo, x2)
             t2 = s2 + b2 + (xo < x2).select(i32(1), i32(0))
+            pe = ng2 * i32(RGU)
+            if const_expr(G2C):
+                # (two column phases, no split-K: run-1 group R0.. as phase indices; phase
+                # A index i -> segment gs + (i + oa) // GA, column group (i + oa) % GA;
+                # phase B -> GA + (i + ob) % GB; R0 may fall inside its first segment)
+                ph = qg == i32(1)
+                gs = R0 // i32(NUR)
+                rc = R0 - gs * i32(NUR)
+                nseg = pe // i32(NUR) - gs
+                oa = fx.min(rc, i32(GA))
+                ob = fx.max(rc - i32(GA), i32(0))
+                nA = nseg * i32(GA) - oa
+                nB = nseg * i32(GB) - ob
+                nBs = nB - nB * i32(G2D) // i32(16)
+
+                def even(n):
+                    b_ = n // C
+                    r_ = n - b_ * C
+                    s_ = xo * b_ + fx.min(xo, r_)
+                    return s_, s_ + b_ + (xo < r_).select(i32(1), i32(0))
+
+                sA, tA = even(nA)
+                sB, tB = even(nBs)
+                s2, t2 = ph.select(sA, s2), ph.select(tA, t2)
+                pb, pe = ph.select(nBs, pb), ph.select(nB, pe)
+                lds_st(L, L_CTL + C_SMPH * 4, ph.select(i32(1), i32(0)))
+                lds_st(L, L_CTL + C_SMB0 * 4, ph.select(sB, i32(0)))
+                lds_st(L, L_CTL + C_SMB1 * 4, ph.select(tB, i32(0)))
+                lds_st(L, L_CTL + C_SMOA * 4, oa)
+                lds_st(L, L_CTL + C_SMOB * 4, ob)
+                lds_st(L, L_CTL + C_SMGS * 4, gs)
+            if const_expr(G2D):
+                lds_st(L, L_CTL + C_SMPB * 4, pb)
+                lds_st(L, L_CTL + C_SMPE * 4, pe)
             r0s = lo.select(s1, hb.select(sh, i32(0)))
             r0t = lo.select(t1, hb.select(th, i32(0)))
             lds_st(L, L_CTL + C_SM2 * 4, r0s)
@@ -362,6 +413,19 @@ def build_smallm(kc: KernelCtx) -> dict:
                 est = p + k
                 h = h + i32(1)
 
+    def _phase_map(L, p):
+        """the run-1 index map (_sm_run nv, off, cb, gs) of column phase p (G2C, when the
+        phases run: A p 0, B p 1), else of the whole rest"""
+        whole = (i32(NUR), i32(0), i32(0), i32(0))
+        if not G2C:
+            return whole
+        ph = lds_ld_i32(L, L_CTL + C_SMPH * 4) == i32(1)
+        nv = i32(GB if p else GA)
+        off = lds_ld_i32(L, L_CTL + (C_SMOB if p else C_SMOA) * 4)
+        cb = i32(GA if p else 0)
+        gs = lds_ld_i32(L, L_CTL + C_SMGS * 4)
+        return tuple(ph.select(v, w) for v, w in zip((nv, off, cb, gs), whole))
+
     @flyc.jit
     def _sm_pool(L, tid, a, bank):
         """(G2D, compute waves, after the static runs) the claims of sm_g2_claims, each
@@ -379,7 +443,7 @@ def build_smallm(kc: KernelCtx) -> dict:
             live = s < t
             if (tid == i32(0)) & live:
                 lds_st_rel(L, L_CTL + C_SMQW * 4, h + i32(2))
-            _sm_run(L, tid, a, s, t, bank, 1, False)
+            _sm_run(L, tid, a, s, t, bank, 1, False, *_phase_map(L, 1))
             go = live.select(i32(1), i32(0))
             h = h + i32(1)
 
@@ -576,20 +640,24 @@ def build_smallm(kc: KernelCtx) -> dict:
             raw_flags(L, tid, a, (qg == i32(1)).select(i32(0), piece), c0, c1)
 
     @flyc.jit
-    def _sm_run(L, tid, a, s0, s1, bank, run, ask):
+    def _sm_run(L, tid, a, s0, s1, bank, run, ask, nv, off, cb, gs):
         """the G2 shares [s0, s1) (share s: segment s // NCK = (row chunk, inter piece of
         qg), its RS column chunk s % NCK; run 1 in units of 1 / RGU share): one GEMM2 per
         segment. ask (G2D, the static run 1): the pool's first claim asked for before the
-        last GEMM2 call when it is short (at most G2DW groups)"""
+        last GEMM2 call when it is short (at most G2DW groups). (G2C, run 1) a column phase:
+        index s -> segment gs + (s + off) // nv, column group cb + (s + off) % nv (the whole
+        range: nv = NCK * U, off = cb = gs = 0)"""
         U = RGU if run == 1 else 1
-        NU = NCK * U
         qg = lds_ld_i32(L, L_CTL + C_DYNP * 4)
-        g0 = s0 // i32(NU)
-        ng = (s1 > s0).select((s1 + i32(NU - 1)) // i32(NU) - g0, i32(0))
+        v0 = s0 + off
+        v1 = s1 + off
+        k0 = v0 // nv
+        ng = (s1 > s0).select((v1 + nv - i32(1)) // nv - k0, i32(0))
         for k_ in range(i32(0), ng, i32(1)):
-            g = g0 + i32(k_)
-            c0 = (fx.max(s0, g * i32(NU)) - g * i32(NU)) * i32(GPC // U)
-            c1 = (fx.min(s1, (g + i32(1)) * i32(NU)) - g * i32(NU)) * i32(GPC // U)
+            kk = k0 + i32(k_)
+            g = gs + kk
+            c0 = (fx.max(v0, kk * nv) - kk * nv) * i32(GPC // U) + cb
+            c1 = (fx.min(v1, (kk + i32(1)) * nv) - kk * nv) * i32(GPC // U) + cb
             jp = g // qg
             if const_expr(ask):  # noqa: SIM102
                 if (
@@ -620,7 +688,23 @@ def build_smallm(kc: KernelCtx) -> dict:
                 lds_ld_i32(L, L_CTL + (C_SM2 + 2 * run + 1) * 4),
                 bank,
                 run,
-                bool(G2D) and run == 1,
+                bool(G2D) and not G2C and run == 1,
+                *((i32(NCK), i32(0), i32(0), i32(0)) if run == 0 else _phase_map(L, 0)),
+            )
+        if const_expr(G2C):
+            # (phase A done: this CTA's first-phase push waves wake; then phase B)
+            if tid == i32(0):
+                lds_st_rel(L, L_CTL + C_SMPA * 4, i32(1))
+            _sm_run(
+                L,
+                tid,
+                a,
+                lds_ld_i32(L, L_CTL + C_SMB0 * 4),
+                lds_ld_i32(L, L_CTL + C_SMB1 * 4),
+                bank,
+                1,
+                bool(G2D),
+                *_phase_map(L, 1),
             )
         if const_expr(G2D):
             _sm_pool(L, tid, a, bank)

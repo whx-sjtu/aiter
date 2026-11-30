@@ -86,6 +86,7 @@ from .mega_moe_tp_config import (
     C_PRDY,
     C_PULL,
     C_RLAND,
+    C_SMPA,
     C_UL,
     C_YAGM,
     CTRL_AGG,
@@ -136,6 +137,8 @@ def build_communication(kc: KernelCtx) -> dict:
     XD, L_AGS, XIB, IPB, AGS_RS = kc.get("XD L_AGS XIB IPB AGS_RS")
     RAW, G2, ALQ = kc.get("RAW G2 ALQ")
     (SMQF,) = kc.get("SMQF")
+    # (small-M G2C) RS column chunks of the first G2 column phase (0: no phases)
+    (G2C,) = kc.get("G2C")
     # (debug) the phase trace's push slots (common.make_trace), by the first helper wave
     trc = make_trace(NT)
 
@@ -1663,22 +1666,35 @@ def build_communication(kc: KernelCtx) -> dict:
     def _dll_items(ws):
         nblk = i32(gpu.grid_dim.x)
         # (8 item streams per CTA: the 4 helper waves', then the compute waves' once their
-        # units are done)
+        # units are done; G2C: the G2D claims' helper wave (2) takes the fourth stream, the
+        # items of the first streams are the first column chunks', pushed early)
+        if G2C and isinstance(ws, int) and ws in (2, 3):
+            ws = 5 - ws
         return i32(gpu.block_id("x")) + i32(ws) * nblk, nblk * i32(8)
+
+    def _phase_wait(L, lane, c):
+        """(G2C) before an item of column chunk c: this CTA's phase-A G2 done (C_SMPA) for
+        a first-phase chunk, all its G2 (C_CDONE) else"""
+        slot = (c < i32(G2C)).select(i32(C_SMPA), i32(C_CDONE))
+        spin0(L, lane, L_CTL + slot * i32(4), i32(1), 4)
 
     @flyc.jit
     def push_dll(L, tid, a, ws=0):
         lane = tid % i32(64)
         # (the helpers idle through the compute: a long nap leaves the SIMDs' issue / LDS
         # to the compute waves)
-        spin0(L, lane, L_CTL + C_CDONE * 4, i32(1), 4)
+        # (G2C: per item, _phase_wait -- a first-phase item from this CTA's phase-A end)
+        if const_expr(not G2C):
+            spin0(L, lane, L_CTL + C_CDONE * 4, i32(1), 4)
         trc(tid, 27)
-        P = uni(lds_ld_acq(L, L_CTL + C_DYNP * 4))
         ttot = a["ttot"]
         it0, istep = _dll_items(ws)
         for it_ in range(it0, ttot * i32(NCK), istep):
             it = i32(it_)
             c = it // ttot
+            if const_expr(G2C):
+                _phase_wait(L, lane, c)
+            P = uni(lds_ld_acq(L, L_CTL + C_DYNP * 4))
             t = it - c * ttot
             c0 = c * i32(CW)
             r_dst, prow = token_dst(a, t)
@@ -1704,10 +1720,10 @@ def build_communication(kc: KernelCtx) -> dict:
                 _raw_part(a, lane, r_dst, prow, c0)
         trc(tid, 29)
         if const_expr(ARLL):
-            final_all_ll(tid, a, ws)
+            final_all_ll(L, tid, a, ws)
             trc(tid, 30)
         if const_expr(FINI):
-            final_own_ll(tid, a, ws)
+            final_own_ll(L, tid, a, ws)
 
     @flyc.jit
     def _push_raw(L, tid, a, t, c0, v, vc, P, r_dst, prow, npc):
@@ -1824,7 +1840,7 @@ def build_communication(kc: KernelCtx) -> dict:
             _push_store(a, r_dst, prow, c0, v, acc, v < i32(CW // 8))
 
     @flyc.jit
-    def final_own_ll(tid, a, ws=0):
+    def final_own_ll(L, tid, a, ws=0):
         """(FINI) this rank's rows: items (column chunk, row) of the push streams"""
         lane = tid % i32(64)
         m = a["m"]
@@ -1834,6 +1850,8 @@ def build_communication(kc: KernelCtx) -> dict:
             it = i32(it_)
             c = it // m
             row = it - c * m
+            if const_expr(G2C):
+                _phase_wait(L, lane, c)
             for j in range_constexpr(VPL):
                 v = lane + i32(j * 64)
                 vc = fx.min(v, i32(CW // 8 - 1))
@@ -1919,7 +1937,7 @@ def build_communication(kc: KernelCtx) -> dict:
         return acc
 
     @flyc.jit
-    def final_all_ll(tid, a, ws=0):
+    def final_all_ll(L, tid, a, ws=0):
         lane = tid % i32(64)
         ttot = a["ttot"]
         trows = a["mmax"] * a["tp"]
@@ -1929,6 +1947,8 @@ def build_communication(kc: KernelCtx) -> dict:
         for it_ in range(it0, ttot * i32(NCK), istep):
             it = i32(it_)
             c = it // ttot
+            if const_expr(G2C):
+                _phase_wait(L, lane, c)
             t = it - c * ttot
             c0 = c * i32(CW)
             for j in range_constexpr(VPL):

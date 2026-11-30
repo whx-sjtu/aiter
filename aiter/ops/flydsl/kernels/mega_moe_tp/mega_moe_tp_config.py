@@ -295,6 +295,9 @@ C_CLAIM, C_PRDY, C_FRDY, C_PBITS, C_RLAND = 56, 60, 61, 62, 63
 # C_PFW: per compute wave, the ring holds the next unit's first slots, C_LBJ2: first row
 # chunk run as single-block pieces (LB mix).
 C_LBB, C_LBN, C_G1FIN, C_TNL = 64, 65, 67, 69
+# small-M G2C: 1 once this CTA's G2 shares of the first column phase are done (its push
+# waves of first-phase items wake on it instead of C_CDONE)
+C_SMPA = 75
 C_G2RDY, C_G2FREE, C_G2END, C_G2V, C_G2U = 76, 77, 78, 79, 80
 C_G2LAST, C_G2VN, C_PFW, C_LBJ2 = 88, 89, 90, 94
 # 1: every activation chunk of the launch landed (the AG helper polled it before the GEMMs
@@ -357,6 +360,7 @@ def kernel_config(
     alq: bool = False,
     sh8: bool = False,
     g2d: int = 0,
+    g2c: int = 0,
 ):
     """The derived compile-time values of one compile_mega_moe_tp instance."""
     a8 = a8 or a16
@@ -495,6 +499,7 @@ def kernel_config(
         + ("_alq" if sm and ar and alq else "")
         + ("_sh8" if sh8 else "")
         + (f"_g2d{g2d}" if sm and g2d else "")
+        + (f"_g2c{g2c}" if sm and 0 < g2c < NCK else "")
     )
     # small-M schedule (smallm.py): needs the dynamic schedule's LL route rows
     SM = bool(sm)
@@ -523,6 +528,9 @@ def kernel_config(
     ALQ = bool(SM and ar and alq)
     # (small-M) sixteenths of the G2 rest claimed at run time (smallm.py G2D; 0: static)
     G2D = int(g2d) if SM else 0
+    # (small-M) the G2 rest in two column phases, the first G2C RS column chunks of every
+    # row chunk first: their push / RS starts while the rest computes (smallm.py G2C; 0: off)
+    G2C = int(g2c) if SM and 0 < g2c < NCK else 0
     # the exported GEMM1 intermediate's bytes per route row (xg)
     # (per plane: IPB)
     IPB = I if a8 else I // 2
