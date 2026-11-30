@@ -75,6 +75,9 @@ CTRL_CLM = CTRL_AGG + NCHA_MAX * LRDY_STRIDE
 #   CTRL_SMD + bank*G1C_STRIDE                   small-M G2D: column groups of the G2 pool
 #                                                claimed (bank: launch epoch parity)
 NCHLB_MAX = 2048
+# (small-M ar) the routes' loads in the kernel prologue (kernel_config RHOIST): off, it
+# made the whole kernel spill more
+RHOIST_ON = False
 G1C_STRIDE = 16
 CTRL_LBSEQ = CTRL_CLM + 2 * LRDY_STRIDE
 CTRL_LBR = CTRL_LBSEQ + LRDY_STRIDE
@@ -532,8 +535,10 @@ def kernel_config(
     # row chunk first: their push / RS starts while the rest computes (smallm.py G2C; 0: off)
     G2C = int(g2c) if SM and 0 < g2c < NCK else 0
     # (small-M ar: the routing is the local input) the routes' register loads in the kernel
-    # prologue, before the activation quant (their latency under it), not in compute_units
-    RHOIST = bool(SM and ar and not MLL)
+    # prologue, before the activation quant (their latency under it), not in compute_units.
+    # Off: their registers live across the quant made the register allocation spill more
+    # through the whole kernel (scratch ops 246 -> 418 on K3.1 mt2; MEGAMOE-PE 0009)
+    RHOIST = RHOIST_ON and bool(SM and ar and not MLL)
     # the exported GEMM1 intermediate's bytes per route row (xg)
     # (per plane: IPB)
     IPB = I if a8 else I // 2
