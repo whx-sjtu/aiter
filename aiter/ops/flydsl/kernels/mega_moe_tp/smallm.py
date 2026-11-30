@@ -20,6 +20,12 @@ bytes per CTA even:
       chunks, then every CTA an even part of the rest. Per chunk of a run: wait for its
       blocks (the w2 prologue already in flight), import its intermediate, one GEMM2 over
       the run's columns -> the route rows (one region: the push sums topk rows only).
+      G2D (g2d > 0): the last g2d / 16 of the rest is a pool instead, claimed at run time
+      in column groups (one device counter per launch, banked by the epoch parity like
+      CTRL_SMC) once a CTA's static runs are done: the CTAs that end G1 / their runs late
+      (HBM / XCD variance, ~10 % of the G1 time) take less of it, so the last G2 ends
+      sooner. A helper wave claims (guided: remaining / 2 CTAs, at least G2DK groups) one
+      claim ahead of the compute waves (LDS C_SMQ*), the device atomic off their path.
 """
 
 from __future__ import annotations
@@ -57,6 +63,7 @@ from .mega_moe_tp_config import (
     C_UROWS,
     C_USEQ,
     CTRL_SMC,
+    CTRL_SMD,
     CTRL_SMF,
     G1C_STRIDE,
     KCS,
@@ -83,6 +90,14 @@ C_SMLAST = 67
 C_SM2R = 74
 # the chunk-table rotation: the plan's chunk j is the table's (j + C_JSH) % chunks (_rot)
 C_JSH = 69
+# (G2D; the LB schedule's GEMM2 ring slots, unused by small-M) the claim the helper wave
+# published last: its first / end group (run 1 units), the claims published, the claims
+# the compute waves asked for; the pool's first / end group
+C_SMQS, C_SMQT, C_SMQH, C_SMQW = 76, 77, 78, 79
+C_SMPB, C_SMPE = 81, 82
+# (G2D) the smallest claim (column groups) and the last static GEMM2 call from which on
+# (at most this many groups) the first claim is asked for before it, not after
+G2DK, G2DW = 2, 4
 
 
 def build_smallm(kc: KernelCtx) -> dict:
@@ -121,6 +136,9 @@ def build_smallm(kc: KernelCtx) -> dict:
     D = max(1, round(256 * NCK / I))
     # the rest run in single groups (GPC per share)
     RGU = GPC
+    # (G2D) sixteenths of the rest claimed at run time (0: all static)
+    (G2D,) = kc.get("G2D")
+    assert 0 <= G2D < 16
 
     # (debug) the phase trace's small-M slots (common.make_trace)
     tr = make_trace()
@@ -137,6 +155,10 @@ def build_smallm(kc: KernelCtx) -> dict:
 
     def smf(a, b, bank):
         return ctrl_at(a, i32(CTRL_SMF) + (bank * i32(NCTA_MAX) + b) * i32(G1C_STRIDE))
+
+    def smd(a, bank):
+        """(G2D) the pool's claim counter (groups claimed) of this launch's bank"""
+        return ctrl_at(a, i32(CTRL_SMD) + bank * i32(G1C_STRIDE))
 
     def _plan_scalars(nun):
         """the G1 layout scalars of this CTA (sm_units / sm_g2_runs)"""
@@ -289,6 +311,12 @@ def build_smallm(kc: KernelCtx) -> dict:
             th = sh + bh + (xh < xr).select(i32(1), i32(0))
             # (G2G: the rest in groups, GPC per share: the last ones' finer spread)
             rest = (ng2 - e1 - eh) * i32(RGU)
+            if const_expr(G2D):
+                # (the pool: the rest's last groups, claimed at run time; sm_g2_claims)
+                pool = rest * i32(G2D) // i32(16)
+                rest = rest - pool
+                lds_st(L, L_CTL + C_SMPB * 4, (e1 + eh) * i32(RGU) + rest)
+                lds_st(L, L_CTL + C_SMPE * 4, ng2 * i32(RGU))
             b2 = rest // C
             x2 = rest - b2 * C
             # (the remainder shares first to the CTAs without the early remainder)
@@ -303,6 +331,57 @@ def build_smallm(kc: KernelCtx) -> dict:
             lds_st(L, L_CTL + (C_SM2 + 3) * 4, t2)
             lds_st(L, L_CTL + C_DYNP * 4, qg)
             lds_st_rel(L, L_CTL + C_SM2R * 4, i32(1))
+
+    @flyc.jit
+    def sm_g2_claims(L, tid, a):
+        """(G2D; the helper wave of sm_g2_runs, after it) this CTA's claims of the G2 pool,
+        one ahead of the compute waves: claim h once they asked for it (C_SMQW > h), its
+        groups [C_SMQS, C_SMQT) then published (C_SMQH = h + 1); an empty claim ends it.
+        Guided sizes: the groups not yet claimed (as of this CTA's last claim) / 2 CTAs,
+        at least G2DK, at most one row chunk's."""
+        if (tid % i32(64)) == i32(0):
+            pb = lds_ld_i32(L, L_CTL + C_SMPB * 4)
+            pe = lds_ld_i32(L, L_CTL + C_SMPE * 4)
+            C = i32(gpu.grid_dim.x)
+            ctr = smd(a, a["epoch"] & i32(1))
+            n = pe - pb
+            h = i32(0)
+            est = i32(0)
+            go = i32(1)
+            while go != i32(0):
+                # (a long nap: the compute waves' SIMD issue / LDS through G1)
+                spin_lds_ge(L, L_CTL + C_SMQW * 4, h + i32(1), 4)
+                k = fx.min(fx.max((n - est) // (C * i32(2)), i32(G2DK)), i32(NCK * RGU))
+                p = g_add_agent(ctr, k)
+                s = fx.min(pb + p, pe)
+                t = fx.min(pb + p + k, pe)
+                lds_st(L, L_CTL + C_SMQS * 4, s)
+                lds_st(L, L_CTL + C_SMQT * 4, t)
+                lds_st_rel(L, L_CTL + C_SMQH * 4, h + i32(1))
+                go = (s < t).select(i32(1), i32(0))
+                est = p + k
+                h = h + i32(1)
+
+    @flyc.jit
+    def _sm_pool(L, tid, a, bank):
+        """(G2D, compute waves, after the static runs) the claims of sm_g2_claims, each
+        run as run-1 groups; the next one asked for as soon as this one is read"""
+        if tid == i32(0):
+            lds_st_rel(L, L_CTL + C_SMQW * 4, i32(1))
+        h = i32(0)
+        go = i32(1)
+        while go != i32(0):
+            spin0(L, tid % i32(64), L_CTL + C_SMQH * 4, h + i32(1))
+            s = lds_ld_i32(L, L_CTL + C_SMQS * 4)
+            t = lds_ld_i32(L, L_CTL + C_SMQT * 4)
+            # (every compute wave read the claim before the helper may overwrite it)
+            cbar(L, tid)
+            live = s < t
+            if (tid == i32(0)) & live:
+                lds_st_rel(L, L_CTL + C_SMQW * 4, h + i32(2))
+            _sm_run(L, tid, a, s, t, bank, 1, False)
+            go = live.select(i32(1), i32(0))
+            h = h + i32(1)
 
     def _chunk(ent):
         return ent & i32(0xFFFF), ent.shrui(i32(24)), ent.shrui(i32(16)) & i32(0xFF)
@@ -497,10 +576,11 @@ def build_smallm(kc: KernelCtx) -> dict:
             raw_flags(L, tid, a, (qg == i32(1)).select(i32(0), piece), c0, c1)
 
     @flyc.jit
-    def _sm_run(L, tid, a, s0, s1, bank, run):
+    def _sm_run(L, tid, a, s0, s1, bank, run, ask):
         """the G2 shares [s0, s1) (share s: segment s // NCK = (row chunk, inter piece of
         qg), its RS column chunk s % NCK; run 1 in units of 1 / RGU share): one GEMM2 per
-        segment"""
+        segment. ask (G2D, the static run 1): the pool's first claim asked for before the
+        last GEMM2 call when it is short (at most G2DW groups)"""
         U = RGU if run == 1 else 1
         NU = NCK * U
         qg = lds_ld_i32(L, L_CTL + C_DYNP * 4)
@@ -511,6 +591,13 @@ def build_smallm(kc: KernelCtx) -> dict:
             c0 = (fx.max(s0, g * i32(NU)) - g * i32(NU)) * i32(GPC // U)
             c1 = (fx.min(s1, (g + i32(1)) * i32(NU)) - g * i32(NU)) * i32(GPC // U)
             jp = g // qg
+            if const_expr(ask):  # noqa: SIM102
+                if (
+                    (tid == i32(0))
+                    & (i32(k_) == ng - i32(1))
+                    & (c1 - c0 <= i32(G2DW * GPC // U))
+                ):
+                    lds_st_rel(L, L_CTL + C_SMQW * 4, i32(1))
             _sm_g2(L, tid, a, _rot(L, jp), c0, c1, bank, g - jp * qg, qg)
 
     @flyc.jit
@@ -533,7 +620,10 @@ def build_smallm(kc: KernelCtx) -> dict:
                 lds_ld_i32(L, L_CTL + (C_SM2 + 2 * run + 1) * 4),
                 bank,
                 run,
+                bool(G2D) and run == 1,
             )
+        if const_expr(G2D):
+            _sm_pool(L, tid, a, bank)
         tr(tid, 21)
 
     return locals()

@@ -158,6 +158,7 @@ def compile_mega_moe_tp(
     xd: bool = False,
     alq: bool = False,
     sh8: bool = False,
+    g2d: int = 0,
 ):
     """Build the launcher of one (shape, variant) instance; LaunchCfg (host) picks them.
 
@@ -189,6 +190,7 @@ def compile_mega_moe_tp(
         GEMM1's intermediate straight to xg; alq (ar): every rank quantizes all rows itself
         (no activation all-gather).
     sh8: (sm) the last expert's weights are MXFP8 (the w1h / w1hs / w2h / w2hs arguments).
+    g2d: (sm) the last g2d / 16 of the G2 rest claimed at run time (smallm.py G2D).
     """
     kc = kernel_config(**locals())
     kc.add(build_communication(kc))
@@ -437,6 +439,8 @@ def compile_mega_moe_tp(
                         if const_expr(kc.SM):
                             kc.sm_g2_runs(L, tid, a)
                         tr(tid, 14, NT + 128)
+                        if const_expr(kc.SM and kc.G2D):
+                            kc.sm_g2_claims(L, tid, a)
                         push_dll(L, tid, a, 2)
                         tr(tid, 15, NT + 128)
                     else:

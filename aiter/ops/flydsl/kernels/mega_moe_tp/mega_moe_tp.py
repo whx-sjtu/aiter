@@ -96,6 +96,8 @@ class LaunchCfg:
     xd: bool = False
     # (small-M ar) every rank quantizes all rows itself (no activation all-gather)
     alq: bool = False
+    # (small-M) sixteenths of the G2 rest claimed at run time (smallm.py G2D; 0: static)
+    g2d: int = 0
 
 
 # --- intra-node symmetric memory (hipIpc, via ipc_heap) ---------------
@@ -272,7 +274,7 @@ class MegaMoeTPLDSError(ValueError):
 # the tuned launch-config fields of a batch (configs/mega_moe_tp_tuned.csv)
 _TUNED_FIELDS = ("mt", "npp", "q", "pf", "lp", "ll", "llr")
 # the small-M tuned launch fields (aiter/configs/mega_moe_tp_sm_tuned.csv)
-_SM_TUNED_FIELDS = ("mt", "nc", "ar2", "nsk", "xd", "sm")
+_SM_TUNED_FIELDS = ("mt", "nc", "ar2", "nsk", "xd", "sm", "g2d")
 
 
 def _mt_table(spec) -> tuple[int, list[tuple[int, int]]]:
@@ -817,6 +819,11 @@ class MegaMoeTPEngine:
             return env == "1"
         return self.a16 and tot >= 64
 
+    def _sm_g2d(self, tot: int) -> int:
+        # (small-M) the G2 pool claimed at run time, sixteenths of the rest (tuned field
+        # g2d; 0: every G2 share placed statically)
+        return max(0, min(15, int(self._sm_tuned(tot).get("g2d", 0))))
+
     def _sm_ar2(self, tot: int) -> bool:
         if not self.ar:
             return False
@@ -879,6 +886,7 @@ class MegaMoeTPEngine:
                     nsk=self._sm_nsk(tot),
                     xd=self._sm_xd(tot),
                     alq=self._sm_alq(tot),
+                    g2d=self._sm_g2d(tot),
                 )
                 # (two-shot all-reduce: CTA b waits for the y flags of local row b; a grid
                 # smaller than the local rows would leave rows unwaited: every CU then)
@@ -1008,6 +1016,7 @@ class MegaMoeTPEngine:
                 xd=cfg.xd,
                 alq=cfg.alq,
                 sh8=self.sh8,
+                g2d=cfg.g2d,
             )
             self._launchers[self._key(cfg)] = fn
         return fn

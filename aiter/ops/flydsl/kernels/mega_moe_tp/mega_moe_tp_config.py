@@ -72,6 +72,8 @@ CTRL_CLM = CTRL_AGG + NCHA_MAX * LRDY_STRIDE
 #                                                row chunk j (bank: launch epoch parity)
 #   CTRL_SMF + (bank*NCTA_MAX + b)*G1C_STRIDE    small-M split-K: K pieces done of GEMM1
 #                                                block b
+#   CTRL_SMD + bank*G1C_STRIDE                   small-M G2D: column groups of the G2 pool
+#                                                claimed (bank: launch epoch parity)
 NCHLB_MAX = 2048
 G1C_STRIDE = 16
 CTRL_LBSEQ = CTRL_CLM + 2 * LRDY_STRIDE
@@ -81,7 +83,8 @@ CTRL_G1C = CTRL_COLC + 2 * NCK_MAX * LRDY_STRIDE
 CTRL_TNC = CTRL_G1C + 2 * NCHLB_MAX * G1C_STRIDE
 CTRL_SMC = CTRL_TNC + TN_MAX
 CTRL_SMF = CTRL_SMC + 2 * NCHLB_MAX * G1C_STRIDE
-CTRL_INTS = CTRL_SMF + 2 * NCTA_MAX * G1C_STRIDE
+CTRL_SMD = CTRL_SMF + 2 * NCTA_MAX * G1C_STRIDE
+CTRL_INTS = CTRL_SMD + 2 * G1C_STRIDE
 # unit records (expert, i0, icnt, kind); LB: kind = UNIT_G1X | piece << 8 | chunk << XQ_SHIFT
 # (a GEMM1 piece exporting its intermediate)
 UNIT_G1X = 3
@@ -353,6 +356,7 @@ def kernel_config(
     xd: bool = False,
     alq: bool = False,
     sh8: bool = False,
+    g2d: int = 0,
 ):
     """The derived compile-time values of one compile_mega_moe_tp instance."""
     a8 = a8 or a16
@@ -490,6 +494,7 @@ def kernel_config(
         + ("_xd" if XD else "")
         + ("_alq" if sm and ar and alq else "")
         + ("_sh8" if sh8 else "")
+        + (f"_g2d{g2d}" if sm and g2d else "")
     )
     # small-M schedule (smallm.py): needs the dynamic schedule's LL route rows
     SM = bool(sm)
@@ -516,6 +521,8 @@ def kernel_config(
     # (small-M ar: every rank holds every row) each rank quantizes all rows into its own
     # activation buffers instead of its 1 / tp all-gathered: no xGMI hop before GEMM1
     ALQ = bool(SM and ar and alq)
+    # (small-M) sixteenths of the G2 rest claimed at run time (smallm.py G2D; 0: static)
+    G2D = int(g2d) if SM else 0
     # the exported GEMM1 intermediate's bytes per route row (xg)
     # (per plane: IPB)
     IPB = I if a8 else I // 2

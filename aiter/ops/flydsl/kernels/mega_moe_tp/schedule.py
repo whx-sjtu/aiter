@@ -30,6 +30,7 @@ from .common import (
     lds_ld_i32,
     lds_st,
     lds_st_rel,
+    make_trace,
     rsrc,
     spin0,
     spin_lds_ge,
@@ -67,6 +68,7 @@ from .mega_moe_tp_config import (
     CTRL_LBR,
     CTRL_LBSEQ,
     CTRL_SMC,
+    CTRL_SMD,
     CTRL_SMF,
     CTRL_XF,
     DYN_MAX,
@@ -104,6 +106,8 @@ def build_schedule(kc: KernelCtx) -> dict:
     SM, route_regs = kc.get("SM route_regs")
     # the exported intermediate's bytes per route row (MXFP4 / MXFP8)
     XIB, IPB, SIB, XD = kc.get("XIB IPB SIB XD")
+    # (debug) the phase trace's slot 31 (common.make_trace): the routes in registers
+    trs = make_trace()
 
     @flyc.jit
     def gemm2_dispatch(L, tid, a, expert, ks0, icnt, r0, rows, signal):
@@ -131,6 +135,8 @@ def build_schedule(kc: KernelCtx) -> dict:
                     i32(0),
                 )
             if bid == i32(0):
+                if tid == i32(0):  # (the G2D pool's claim counter)
+                    g_st_sys(ctrl_at(a, i32(CTRL_SMD) + nb * i32(G1C_STRIDE)), i32(0))
                 for j_ in range(tid, i32(NCTA_MAX), i32(64)):
                     g_st_sys(
                         ctrl_at(
@@ -220,6 +226,7 @@ def build_schedule(kc: KernelCtx) -> dict:
         if const_expr(ar and not DLL):
             zero_masked(L, tid % i32(64), a, tid // i32(64), NW)
         cbar(L, tid)
+        trs(tid, 31)  # (debug trace: the routes in registers; the plan follows)
         if const_expr(MLL):  # noqa: SIM102
             if tid == i32(0):
                 lds_st_rel(L, L_CTL + C_RLAND * 4, i32(1))
