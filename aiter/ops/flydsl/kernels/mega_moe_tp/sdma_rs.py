@@ -22,12 +22,18 @@ with the same row count, eagerly (not graph-capturable: the expected signal coun
 state). Wire format bf16 (lossless collectives).
 """
 
-from __future__ import annotations
-
+# (no `from __future__ import annotations`: FlyDSL reads the @kernel parameters' annotations
+# as types; as strings naming a function-local `fx` they do not resolve and the parameters are
+# not passed as DSL values -- the first version faulted on its pointer arguments)
 import functools
 
+import flydsl.compiler as flyc
+import flydsl.expr as fx
 import torch
 import torch.distributed as dist
+from flydsl.compiler.extern_link import link_extern
+from flydsl.expr import gpu, range_constexpr, rocdl
+from flydsl.expr.extern import ffi
 
 from ....communication import SdmaComm, sdma_bitcode
 from ..tensor_shim import _run_compiled
@@ -42,12 +48,6 @@ QUEUE = 1
 
 @functools.cache
 def _compile_puts(tp: int):
-    import flydsl.compiler as flyc
-    import flydsl.expr as fx
-    from flydsl.compiler.extern_link import link_extern
-    from flydsl.expr import gpu, range_constexpr
-    from flydsl.expr.extern import ffi
-
     put_ptr = link_extern(
         ffi(
             "cco_sdma_put_ptr_rsig__thread",
@@ -118,12 +118,6 @@ def _compile_puts(tp: int):
 
 @functools.cache
 def _compile_wait(tp: int):
-    import flydsl.compiler as flyc
-    import flydsl.expr as fx
-    from flydsl.compiler.extern_link import link_extern
-    from flydsl.expr import gpu, rocdl
-    from flydsl.expr.extern import ffi
-
     sig_slot = link_extern(
         ffi("cco_sdma_signal_slot", ["uint64", "int32", "int32"], "uint64"),
         bitcode_path=sdma_bitcode(),
