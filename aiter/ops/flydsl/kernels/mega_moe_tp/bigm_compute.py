@@ -132,10 +132,13 @@ class MegaMoeTPBigM:
         ygather=False,
         situ=(1.0, 1.0),
         shared=None,
+        rows_gather=True,
     ):
         """shared: the shared expert's (index experts) MXFP8 (w1, w1_scale, w2, w2_scale)
         (mega_moe_tp.shuffle_weight_mega_fp8 + e8m0_shuffle); w1 / w2 then the routed ones
-        only (experts)"""
+        only (experts). rows_gather False: no arena region for gather_rows (it raises).
+        """
+        self.rows_gather = bool(rows_gather)
         self.sh8 = shared is not None
         self.H, self.I, self.E, self.K = hidden, inter, experts, topk
         self.K1, self.NE = topk + 1, experts + 1
@@ -195,9 +198,10 @@ class MegaMoeTPBigM:
         )
         for r_ in self.REGIONS:
             sd.reserve(r_, sizes[r_])
-        # gather_rows: every rank's bf16 tail rows (not a kernel region)
-        sd.reserve("brows", 2 * T * H * 2)  # two buffers in turn
-        sd.reserve("bflag", tp * 64)  # per-rank epoch flags (gather_rows)
+        # gather_rows: every rank's bf16 tail rows (not a kernel region; rows_gather only)
+        if self.rows_gather:
+            sd.reserve("brows", 2 * T * H * 2)  # two buffers in turn
+            sd.reserve("bflag", tp * 64)  # per-rank epoch flags (gather_rows)
         sd.commit()
         # the signal-base buffer each launch reads (the other: the next launch's, from GW)
         self._cpar = 0
@@ -270,6 +274,11 @@ class MegaMoeTPBigM:
         call k's rows."""
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("MegaMoeTP big-M: gather_rows is not graph-capturable")
+        if not self.rows_gather:
+            raise RuntimeError(
+                "MegaMoeTP big-M: built without the rows gather region "
+                "(MegaMoeTPConfig.bigm_rows_gather=False)"
+            )
         m, H = rows.shape
         T = m * self.tp
         if T > self.Tmax or rows.dtype != torch.bfloat16 or H != self.H:

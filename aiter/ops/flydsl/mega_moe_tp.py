@@ -204,6 +204,10 @@ class MegaMoeTPConfig:
     # max_local_tokens is an upper bound: without a big-M path, lowered to what the small
     # engine holds (MegaMoeTP.max_local_tokens) instead of raising
     fit_max_local: bool = False
+    # the big-M arena's region for the fused tail's bf16 rows gather (forward(tail, bf16=
+    # True); 2 x max tokens x model_dim bf16, 235 MB at 16K x 3584): False leaves it out
+    # (then the tail's bf16 rows of big-M batches raise) for callers without a tail
+    bigm_rows_gather: bool = True
 
 
 class MegaMoeTP:
@@ -539,6 +543,7 @@ class MegaMoeTP:
                 device=a["device"],
                 act=cfg.activation.name.lower(),
                 ygather=cfg.comm_mode == "ar",
+                rows_gather=cfg.bigm_rows_gather,
                 shared=self.shared,
                 situ=(
                     cfg.beta if cfg.beta is not None else 1.0,
