@@ -727,7 +727,14 @@ def compile_bigm_kernel(
     # many routes per token (topk + 1 > 9: Kimi K3.1's 16): the units' route rows stored
     # write-through (sc0 sc1), their completion the release -- no XCD-wide L2 writeback
     # (buffer_wbl2) after every unit (K3.1 16k: -4%; few routes per token: no gain)
-    RWT = K1 > 9
+    # AITER_BIGM_RWT (tuned per plan; default: many routes per token): 0 the cached stores
+    # + the per-unit L2 writeback instead
+    RWT = int(_opt("AITER_BIGM_RWT", str(int(K1 > 9))))
+    # AITER_BIGM_RQC: the topk sum's bf16 route-row loads -- 0 sc1 (CAUX), 1 sc1 +
+    # nontemporal (each route row is read once: no L2 / MALL allocation)
+    RQC = int(_opt("AITER_BIGM_RQC", "0"))
+    assert RQC in (0, 1)
+    CRQ = CAUX | (2 if RQC else 0)
     # MoE-output RS rows as int4 (+ bf16 scale per 32)
     E4 = int(_opt("AITER_BIGM_E4", "0"))
     # E rows in bf16 (comm_dtype "bf16": the reduce-scatter unquantized; over E4 / int8)
@@ -939,6 +946,8 @@ def compile_bigm_kernel(
         + ("_hu2" if HU else "")
         + ("_yq2" if QY != QQ else "")
         + ("_i8r" if I8R else "")
+        + ("" if RWT == int(K1 > 9) else f"_rwt{RWT}")
+        + (f"_rqc{RQC}" if RQC else "")
         + ("" if act == "swiglu" else f"_{act}{fb(swiglu_limit)}")
         + (f"_b{fb(situ_beta)}_{fb(situ_linear_beta)}" if act == "situv2" else "")
     )
@@ -2027,7 +2036,7 @@ def compile_bigm_kernel(
                             * i32(2),
                             0,
                             T.vec(4, T.i32),
-                            CAUX,
+                            CRQ,
                         )
                         for t in range(K1)
                     ]
