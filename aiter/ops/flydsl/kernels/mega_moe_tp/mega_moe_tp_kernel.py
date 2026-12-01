@@ -730,9 +730,10 @@ def compile_bigm_kernel(
     # AITER_BIGM_RWT (tuned per plan; default: many routes per token): 0 the cached stores
     # + the per-unit L2 writeback instead
     RWT = int(_opt("AITER_BIGM_RWT", str(int(K1 > 9))))
-    # AITER_BIGM_RQC: the topk sum's bf16 route-row loads -- 0 sc1 (CAUX), 1 sc1 +
-    # nontemporal (each route row is read once: no L2 / MALL allocation)
-    RQC = int(_opt("AITER_BIGM_RQC", "0"))
+    # AITER_BIGM_RQC: the topk sum's bf16 route-row loads -- 1 (default) sc1 + nontemporal
+    # (each route row is read once: no L2 / MALL allocation; K3.1 TP8 8k / 16k: kernel
+    # -3.0 / -3.2 %, bit-exact), 0 sc1 (CAUX)
+    RQC = int(_opt("AITER_BIGM_RQC", "1"))
     assert RQC in (0, 1)
     CRQ = CAUX | (2 if RQC else 0)
     # MoE-output RS rows as int4 (+ bf16 scale per 32)
@@ -947,7 +948,9 @@ def compile_bigm_kernel(
         + ("_yq2" if QY != QQ else "")
         + ("_i8r" if I8R else "")
         + ("" if RWT == int(K1 > 9) else f"_rwt{RWT}")
-        + (f"_rqc{RQC}" if RQC else "")
+        # (always in the name: a cached kernel of an older tree -- sc1 loads, no suffix --
+        # is never taken for this one)
+        + f"_rqc{RQC}"
         + ("" if act == "swiglu" else f"_{act}{fb(swiglu_limit)}")
         + (f"_b{fb(situ_beta)}_{fb(situ_linear_beta)}" if act == "situv2" else "")
     )
