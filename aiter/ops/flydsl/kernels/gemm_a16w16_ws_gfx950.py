@@ -98,7 +98,8 @@ def ws_geometry(m, n, k, split_k, m_waves, bands=None, bk=BK):
 def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0, red=0, a_aux=AUX_A, b_aux=AUX_B,
              plt=0, a_lds=0, bk=BK, a_dist=1):
     """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument.
-    dbg (timing probes, wrong results): bit 1 no epilogue, 2 no MFMA, 4 no A loads, 8 no B DMA."""
+    dbg (timing probes, wrong results): bit 1 no epilogue, 2 no MFMA, 4 no A loads, 8 no B DMA,
+    16 (with 1) the XCC id of each workgroup as int32 at WS[pid] instead of the sum."""
     assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None, bk)
     BK = bk  # noqa: N806 (the build's K block)
@@ -366,7 +367,14 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
             dsum = c[0]
             for q in range_constexpr(1, WMS * BNS):
                 dsum = std_arith.AddFOp(dsum, c[q]).result
-            _bstore(dsum, _rsrc(WS, 256 * THREADS * 16), pid * (THREADS * 4) + fx.Int32(tid) * 4, 0)
+            if const_expr(dbg & 16):  # where each workgroup ran (the band / chunk map assumes xcc = pid % 8)
+                xcc = llvm.InlineAsmOp(T.i32, [], "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID)", "=s",
+                                       has_side_effects=True).result
+                if tid == 0:
+                    v = fx.Vector.from_elements([fx.Int32(xcc) * 1000 + pid % 8, pid], fx.Int32)
+                    _bstore(v, _rsrc(WS, 4096), pid * 2, 0)
+            else:
+                _bstore(dsum, _rsrc(WS, 256 * THREADS * 16), pid * (THREADS * 4) + fx.Int32(tid) * 4, 0)
         elif const_expr(S == 1):
             store_c(c)
         else:
