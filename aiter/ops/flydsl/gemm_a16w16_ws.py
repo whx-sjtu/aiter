@@ -56,6 +56,15 @@ def ws_name_kwargs(params):
             "apf": params["group_m"] >> 4 & 1}
 
 
+def ws_fit_waves(m, m_waves):
+    """The largest wave count <= m_waves that gives every wave rows at M m (16-row fragments split evenly)."""
+    mb = -(-m // 16)
+    w = max(1, min(m_waves, mb))
+    while w > 1 and (w - 1) * -(-mb // w) >= mb:
+        w -= 1
+    return w
+
+
 def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=4, bands=0, bk=64, a_dist=2, local=0, sync=0,
                    wspec=0, own=0, wb=0, apf=0, xskew=0):
     """out[M, N] = a[M, K] @ b[N, K]^T, BF16 in and out, fp32 accumulation, one rounding."""

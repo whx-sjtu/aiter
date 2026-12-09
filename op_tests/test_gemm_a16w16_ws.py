@@ -120,6 +120,22 @@ def test_ws_variants_bit_identical(m, m_waves, n, k, s, local, sync, wspec, own,
     assert all(torch.equal(g, ref) for g in got)
 
 
+def test_ws_fit_waves():
+    """A tuned row serves smaller M too (the lookup's nextPow2 step); every wave must keep rows."""
+    from aiter.ops.flydsl.gemm_a16w16_ws import ws_fit_waves
+    from aiter.ops.flydsl.kernels.gemm_a16w16_ws_gfx950 import ws_geometry
+
+    assert ws_fit_waves(240, 4) == 4 and ws_fit_waves(144, 3) == 3 and ws_fit_waves(240, 8) == 8
+    for m in range(1, 257):
+        for w in (1, 3, 4, 5, 8, 9):
+            f = ws_fit_waves(m, w)
+            assert 1 <= f <= w
+            ws_geometry(m, 6016, 7168, 4, f, bk=64)  # raises if a wave got no rows
+            if f < w:  # one more wave would leave one empty
+                with pytest.raises(ValueError):
+                    ws_geometry(m, 6016, 7168, 4, f + 1, bk=64)
+
+
 def test_ws_name_fields():
     """A ws tuned name's fields map onto the kernel's arguments."""
     from aiter.ops.flydsl.gemm_a16w16_ws import ws_name_kwargs, ws_name_supported

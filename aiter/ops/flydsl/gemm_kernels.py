@@ -18,7 +18,7 @@ from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .gemm_a16w16_band import band_stream_name_supported, gemm_a16w16_band
 from .gemm_a16w16_gfx1250 import gemm_a16w16 as gemm_a16w16_gfx1250
-from .gemm_a16w16_ws import gemm_a16w16_ws, ws_name_kwargs, ws_name_supported
+from .gemm_a16w16_ws import gemm_a16w16_ws, ws_fit_waves, ws_name_kwargs, ws_name_supported
 from .kernels.gemm_a16w16_gfx950 import (
     SPLIT_K_SEMAPHORE_MAX_LEN,
     gemm_a16w16,
@@ -332,6 +332,8 @@ def flydsl_hgemm(
         kw = ws_name_kwargs({"split_k": split_k, "m_waves": m_waves, "stages": stages, "block_n": block_n,
                              "block_k": block_k, "n_waves": n_waves, "k_waves": k_waves, "k_stagger": k_stagger,
                              "group_m": group_m})
+        # the lookup also serves M below the row's (its nextPow2 step: M 78 -> the 128 row): fewer waves then
+        kw["m_waves"] = ws_fit_waves(a.shape[0], kw["m_waves"])
         with torch.cuda.stream(launch_stream):
             a = a if a.is_contiguous() else a.contiguous()
             b = b if b.is_contiguous() else b.contiguous()
