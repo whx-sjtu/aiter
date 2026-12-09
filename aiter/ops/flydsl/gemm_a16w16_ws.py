@@ -28,7 +28,7 @@ def _ws_buffers(stream, device, n, split_k):
 
 def ws_name_supported(params):
     """Tuned-name fields of a ws row: t256x<bands>x<bk>x<stages>_ks<split_k>_w<m_waves>x<a_dist>x<local + 1>
-    _gm<sync + 2 wspec + 4 own + 8 wb>, BF16 in and out, no bias, gfx950. M, N, K are checked at launch."""
+    _gm<sync + 2 wspec + 4 own + 8 wb + 16 apf>, BF16 in and out, no bias, gfx950. M, N, K are checked at launch."""
     return (
         params["dtype"] == params["out_dtype"] == "bf16"
         and params["target_gfx"] == "gfx950"
@@ -40,7 +40,7 @@ def ws_name_supported(params):
         and 1 <= params["m_waves"] <= 16
         and params["split_k"] >= 1
         and params["stages"] >= 2
-        and 0 <= params["group_m"] <= 15
+        and 0 <= params["group_m"] <= 31
         and (not params["group_m"] & 8 or (params["group_m"] & 1 and params["k_waves"] == 2))  # wb: sync, local
         and not params["k_stagger"]
         and not params["b_non_temporal"]
@@ -52,11 +52,12 @@ def ws_name_kwargs(params):
     return {"split_k": params["split_k"], "m_waves": params["m_waves"], "stages": params["stages"],
             "bands": params["block_n"], "bk": params["block_k"], "a_dist": params["n_waves"],
             "local": params["k_waves"] - 1, "sync": params["group_m"] & 1, "wspec": params["group_m"] >> 1 & 1,
-            "own": params["group_m"] >> 2 & 1, "wb": params["group_m"] >> 3 & 1}
+            "own": params["group_m"] >> 2 & 1, "wb": params["group_m"] >> 3 & 1,
+            "apf": params["group_m"] >> 4 & 1}
 
 
 def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=4, bands=0, bk=64, a_dist=2, local=0, sync=0,
-                   wspec=0, own=0, wb=0, xskew=0):
+                   wspec=0, own=0, wb=0, apf=0, xskew=0):
     """out[M, N] = a[M, K] @ b[N, K]^T, BF16 in and out, fp32 accumulation, one rounding."""
     if get_gfx() != "gfx950" or torch.cuda.get_device_properties(a.device).multi_processor_count != 256:
         raise ValueError("ws GEMM requires gfx950 with 256 CUs")
@@ -73,7 +74,7 @@ def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=4, bands=0, b
     stream = torch.cuda.current_stream(a.device)
     ws, sem = _ws_buffers(stream, a.device, n, split_k) if split_k > 1 else (out, out)
     # one build per 16-row bucket (the tuned lookup's granularity), M is a launch argument
-    exe = build_ws(-(-m // 16) * 16, n, k, split_k, m_waves, stages, bands, bk, a_dist, local, sync, wspec, own, wb, xskew)
+    exe = build_ws(-(-m // 16) * 16, n, k, split_k, m_waves, stages, bands, bk, a_dist, local, sync, wspec, own, wb, apf, xskew)
     _run_compiled(exe, ptr_arg(out, fx.BFloat16), ptr_arg(a, fx.BFloat16), ptr_arg(b, fx.BFloat16),
                   ptr_arg(ws, fx.Float32), ptr_arg(sem, fx.Int64), m, fx.Stream(stream))
     return out

@@ -99,7 +99,7 @@ def chain_schedule(kl, dist, loads):
 
 
 @functools.lru_cache(maxsize=256)
-def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0, sync=0, wspec=0, own=0, wb=0, xskew=0):
+def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0, sync=0, wspec=0, own=0, wb=0, apf=0, xskew=0):
     """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument.
     sync 1: the band's ticket is taken at the start (its latency hides under the main loop) and each chunk
     publishes (launch, XCC) after its partial; one spin on those S slots both waits for the band and tells
@@ -112,6 +112,8 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
     wb 1 (local=1, sync=1): the partials are stored write-back (sc0) and read from L2 when the band's S chunks
     share an XCC (sync's slots tell); otherwise each chunk writes the same partials through from its registers and
     the band syncs once more before reading them from memory. Saves writing the partials through to memory.
+    apf 1: a wave reads its A fragments of the next 32-K step with the next B fragments, before the MFMAs of this
+    one (apf 0 reads them two at a time between the MFMAs, each LDS latency exposed: ISA, 12-09). Same MFMA order.
     xskew 1 (tests only): each chunk reports XCC + ks, so no band looks co-located (the memory read-back paths)."""
     assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None, bk)
@@ -297,38 +299,44 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
             rocdl.sched_barrier(0)
             c = list(c)
             bf = [load_b_frag(s, jj, 0) for jj in range_constexpr(BNS)]
+            af = None
+            if const_expr(apf):  # this step's A before the next step's B and A: the first MFMA waits for less
+                af = [a_lds_frag(ablk, i, 0) for i in range_constexpr(WMS)]
+                rocdl.sched_barrier(0)
             for kk in range_constexpr(BK // 32):
-                nxt = None
+                nxt, anxt = None, None
                 if const_expr(kk + 1 < BK // 32):
                     nxt = [load_b_frag(s, jj, kk + 1) for jj in range_constexpr(BNS)]
+                    if const_expr(apf):
+                        anxt = [a_lds_frag(ablk, i, kk + 1) for i in range_constexpr(WMS)]
                 rocdl.sched_barrier(0)
                 for i in range_constexpr(WMS):
-                    af = a_lds_frag(ablk, i, kk)
+                    a_i = af[i] if apf else a_lds_frag(ablk, i, kk)
                     for jj in range_constexpr(BNS):
-                        c[i * BNS + jj] = mfma(af, bf[jj], c[i * BNS + jj])
+                        c[i * BNS + jj] = mfma(a_i, bf[jj], c[i * BNS + jj])
                 rocdl.sched_barrier(0)
-                bf = nxt
+                bf, af = nxt, anxt
             return c
 
         # ---------------------------------------------------------- pipeline (ws_schedule)
         is_loader = fx.Int32(wid_u) == NC  # wspec: the B loader wave (uniform a wave)
 
-        def block_wspec(it, stage, c):
-            a, b, (wa, wb) = SCHED[it] if isinstance(it, int) else SCHED[L0]
-            rocdl.s_barrier()  # block `it` is in LDS (the loader waited for it); stage of block it-1 is free
-            if is_loader:
-                if const_expr(b is not None):
-                    rocdl.sched_barrier(0)
-                    dma_b(it + STAGES - 1, (stage + STAGES - 1) % STAGES)
-                vm_wait(wb)
-            else:
-                c = compute(stage, it, c, (lambda: dma_a(it + D)) if a is not None else None, None)
-                vm_wait(wa)
-            return c
+        def block_load(it, stage):
+            """wspec loader wave: B DMA STAGES - 1 blocks ahead, then wait until block it + 1 landed."""
+            _, b, (_, wb) = SCHED[it] if isinstance(it, int) else SCHED[L0]
+            rocdl.s_barrier()  # every wave is done with the stage block it-1 used
+            if const_expr(b is not None):
+                rocdl.sched_barrier(0)
+                dma_b(it + STAGES - 1, (stage + STAGES - 1) % STAGES)
+            vm_wait(wb)
 
         def block(it, stage, c):
-            if const_expr(wspec):
-                return block_wspec(it, stage, c)
+            if const_expr(wspec):  # a compute wave: A a_dist blocks ahead; the loader waited for B
+                a, _, (wa, _) = SCHED[it] if isinstance(it, int) else SCHED[L0]
+                rocdl.s_barrier()  # block `it` is in LDS; the stage block it-1 used is free
+                c = compute(stage, it, c, (lambda: dma_a(it + D)) if a is not None else None, None)
+                vm_wait(wa)
+                return c
             a, b, wait = SCHED[it] if isinstance(it, int) else SCHED[L0]
             issue_a = (lambda: dma_a(it + D)) if a is not None else None
             issue_b = None
@@ -340,33 +348,46 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
             vm_wait(wait)
             return c
 
+        def k_loop(c):
+            """Blocks [0, L0) and [L1, KL) unrolled, [L0, L1) an scf.for; c None for the loader wave."""
+            step = block_load if c is None else block
+            for it in range_constexpr(L0):
+                c = step(it, it % STAGES) if c is None else step(it, it % STAGES, c)
+            if const_expr(L1 > L0):
+                init = [arith.constant(L0 % STAGES, index=True)] + (c or [])
+                for it, st in range(L0, L1, 1, init=init):
+                    stage = fx.Index(st[0])
+                    cc = None if c is None else block(it, stage, st[1:])
+                    if const_expr(c is None):
+                        block_load(it, stage)
+                    res = yield [(stage + 1) % STAGES] + (cc or [])
+                if const_expr(c is not None):
+                    c = list(res[1:])
+            for it in range_constexpr(L1, KL):
+                c = step(it, it % STAGES) if c is None else step(it, it % STAGES, c)
+            return c
+
+        c = [acc0] * (WMS * BNS)
         if const_expr(wspec):
+            # separate loops for the loader and the compute waves (the same blocks, one barrier each): with the
+            # role branch inside the loop the compiler copied every accumulator each block (ISA, 12-09)
             if is_loader:
                 for s in range_constexpr(min(STAGES - 1, KL)):
                     dma_b(s, s)
                 vm_wait(FIRST_B)
+                k_loop(None)
             else:
                 for x in range_constexpr(min(D, KL)):
                     dma_a(x)
                 vm_wait(FIRST_A)
+                c = k_loop(c)
         else:
             for s in range_constexpr(min(STAGES - 1, KL)):
                 dma_b(s, s)
             for x in range_constexpr(min(D, KL)):
                 dma_a(x)
             vm_wait(FIRST_WAIT)
-        c = [acc0] * (WMS * BNS)
-        for it in range_constexpr(L0):
-            c = block(it, it % STAGES, c)
-        if const_expr(L1 > L0):
-            init = [arith.constant(L0 % STAGES, index=True)] + c
-            for it, st in range(L0, L1, 1, init=init):
-                stage = fx.Index(st[0])
-                c = block(it, stage, st[1:])
-                res = yield [(stage + 1) % STAGES] + c
-            c = res[1:]
-        for it in range_constexpr(L1, KL):
-            c = block(it, it % STAGES, c)
+            c = k_loop(c)
 
         # ---------------------------------------------------------- epilogue
         # lane holds C[m = m_base + i*16 + lane%16][n = row0 + jj*16 + lane//16*4 + (0..3)]
