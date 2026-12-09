@@ -97,7 +97,8 @@ def ws_geometry(m, n, k, split_k, m_waves, bands=None):
 @functools.lru_cache(maxsize=256)
 def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0, red=0, a_aux=AUX_A, b_aux=AUX_B,
              plt=0):
-    """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument."""
+    """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument.
+    dbg (timing probes, wrong results): bit 1 no epilogue, 2 no MFMA, 4 no A loads, 8 no B DMA."""
     assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None)
     S, KL, WMS, NBLK, NB, BNS = split_k, g["kl"], g["wms"], g["nblk"], g["bands"], g["bn_steps"]
@@ -181,6 +182,9 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
 
         def load_a(kblk):
             """A fragments of BK block kblk: [m step][k32 step] -> bf16x8."""
+            if const_expr(dbg & 4):  # dbg bit 4: no A loads (zeros)
+                z = arith.constant_vector(0.0, T.vec(VEC, T.bf16))
+                return [[z] * (BK // 32) for _ in range(WMS)]
             soff = fx.arith.unwrap(fx.Int32(kblk * (BK * 2)))
             out = []
             for i in range_constexpr(WMS):
@@ -205,6 +209,8 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
             b_voff.append(_as_i32((r < nrows).select(off, fx.Int32(0x7FFFFFF0))))  # rows past the band read zero
 
         def dma_b(kblk, stage):
+            if const_expr(dbg & 8):  # dbg bit 8: no B DMA
+                return
             st_off = arith.index_cast(T.i64, fx.Index(stage) * (B_STAGE * 2))
             ptr = _gep(_lds_ptr3(lds_i64, fx.Int64(st_off)), warp_off)
             soff = fx.arith.unwrap(fx.Int32(kblk * (BK * 2)))
@@ -240,7 +246,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                 if const_expr(kk + 1 < BK // 32):
                     nxt = [load_b_frag(s, jj, kk + 1) for jj in range_constexpr(BNS)]
                 rocdl.sched_barrier(0)
-                for i in range_constexpr(WMS if dbg != 2 else 0):  # dbg 2: no MFMA (data movement alone)
+                for i in range_constexpr(0 if dbg & 2 else WMS):  # dbg bit 2: no MFMA (data movement alone)
                     for jj in range_constexpr(BNS):
                         c[i * BNS + jj] = mfma(a_cur[i][kk], bf[jj], c[i * BNS + jj])
                 rocdl.sched_barrier(0)
@@ -313,7 +319,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                     v = Vector(vals[i * BNS + jj]).to(fx.BFloat16)
                     _bstore(v, c_rsrc, out_off(i, jj, n, fx.Int32(0)), c_aux)
 
-        if const_expr(dbg == 1):  # dbg 1: main loop alone: one fp32x4 a lane keeps the MFMAs live, no C
+        if const_expr(dbg & 1):  # dbg bit 1: main loop alone: one fp32x4 a lane keeps the MFMAs live, no C
             dsum = c[0]
             for q in range_constexpr(1, WMS * BNS):
                 dsum = std_arith.AddFOp(dsum, c[q]).result
@@ -334,7 +340,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
             rocdl.s_waitcnt(vmcnt=0)
             rocdl.s_barrier()
             flag = lds + (STAGES * B_STAGE)
-        if const_expr(S > 1 and red == 1 and dbg != 1 and plt == 1):
+        if const_expr(S > 1 and red == 1 and not dbg & 1 and plt == 1):
             if tid == 0:  # as red 1 below; then 1/S of the band's fragment lanes
                 tk = fx.atomic_add(_global_sync_ptr(SEM, band, fx.Int64), fx.Int64(1), syncscope="agent")
                 target = tk - tk % S + S
@@ -359,7 +365,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                                                     aux=ir.IntegerAttr.get(T.i32, AUX_SYS)).result
                     fsum = fv if fsum is None else std_arith.AddFOp(fsum, fv).result
                 _bstore(Vector(fsum).to(fx.BFloat16), c_rsrc, ok.select(mm * n + row0 + nn, fx.Int32(0x3FFFFFF0 // 4)), c_aux)
-        elif const_expr(S > 1 and red == 1 and dbg != 1):
+        elif const_expr(S > 1 and red == 1 and not dbg & 1):
             # red 1: every K chunk waits for the band's S partials (spin on the monotonic semaphore, as the FT
             # split-K protocol does) and sums its 1/S of the rows: the S-1 tile reads spread over S CUs
             if tid == 0:
@@ -386,7 +392,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                                                     aux=ir.IntegerAttr.get(T.i32, AUX_SYS)).result
                     rsum = rv if rsum is None else std_arith.AddFOp(rsum, rv).result
                 _bstore(Vector(rsum).to(fx.BFloat16), c_rsrc, ok.select(rr * n + row0 + cc, fx.Int32(0x3FFFFFF0 // 4)), c_aux)
-        elif const_expr(S > 1 and dbg != 1):
+        elif const_expr(S > 1 and not dbg & 1):
             if tid == 0:
                 ticket = fx.atomic_add(_global_sync_ptr(SEM, band, fx.Int64), fx.Int64(1), syncscope="agent")
                 last = (ticket % S == S - 1).select(fx.Float32(1.0), fx.Float32(0.0))
