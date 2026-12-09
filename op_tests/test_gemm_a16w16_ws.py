@@ -42,10 +42,10 @@ def test_bands_cover_n_once(n, k, s):
 
 
 @pytest.mark.skipif(not os.path.exists("/opt/rocm/llvm/bin/llvm-objdump"), reason="needs llvm-objdump")
-@pytest.mark.parametrize("m,n,k,s,wm,local,wspec,own", [(144, 6016, 7168, 4, 3, 1, 0, 0), (176, 6284, 7168, 4, 4, 1, 1, 0),
-                                                         (128, 3808, 7168, 4, 4, 0, 0, 0), (128, 7168, 3584, 4, 4, 1, 1, 0),
-                                                         (144, 6016, 7168, 4, 3, 1, 0, 1), (240, 6016, 7168, 4, 4, 1, 1, 1)])
-def test_main_loop_registers_waited(m, n, k, s, wm, local, wspec, own, monkeypatch):
+@pytest.mark.parametrize("m,n,k,s,wm,local,wspec,own,wb", [(144, 6016, 7168, 4, 3, 1, 0, 0, 0), (176, 6284, 7168, 4, 4, 1, 1, 0, 0),
+                                                            (128, 3808, 7168, 4, 4, 0, 0, 0, 0), (128, 7168, 3584, 4, 4, 1, 1, 0, 0),
+                                                            (144, 6016, 7168, 4, 3, 1, 0, 1, 0), (240, 6016, 7168, 4, 4, 1, 1, 1, 1)])
+def test_main_loop_registers_waited(m, n, k, s, wm, local, wspec, own, wb, monkeypatch):
     """The loads are inline asm: no instruction may touch a register before a vmcnt wait covers its load."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
@@ -56,7 +56,7 @@ def test_main_loop_registers_waited(m, n, k, s, wm, local, wspec, own, monkeypat
 
     monkeypatch.setenv("COMPILE_ONLY", "1")
     monkeypatch.setenv("ARCH", "gfx950")
-    exe = build_ws(m, n, k, s, wm, 4, 0, 64, 2, local, 1, wspec, own)
+    exe = build_ws(m, n, k, s, wm, 4, 0, 64, 2, local, 1, wspec, own, wb)
     p = [flyc.from_c_void_p(t, 0) for t in (fx.BFloat16, fx.BFloat16, fx.BFloat16, fx.Float32, fx.Int64)]
     _run_compiled(exe, *p, m, 0)
     assert check_text(disassemble(exe)) == []
@@ -94,10 +94,14 @@ def test_ws_matches_fp32(m, m_waves, n, k, s, local, sync, wspec):
 
 @pytest.mark.skipif(not _gpu_ok(), reason="gfx950 with 256 CUs")
 @pytest.mark.parametrize("m,m_waves", [(144, 3), (240, 4), (37, 1)])
-@pytest.mark.parametrize("n,k,s", [(6016, 7168, 4), (7168, 3584, 2), (3808, 7168, 4)])
-@pytest.mark.parametrize("local,sync,wspec", [(0, 0, 0), (1, 0, 0), (1, 1, 1)])
-def test_ws_own_equals_lanes(m, m_waves, n, k, s, local, sync, wspec):
-    """own=1 sums the same partials in the same order as the lane-spread reduction: bit-identical output."""
+@pytest.mark.parametrize("n,k,s", [(6016, 7168, 4), (3808, 7168, 4)])
+@pytest.mark.parametrize("local,sync,wspec", [(1, 0, 0), (1, 1, 0), (1, 1, 1)])
+@pytest.mark.parametrize("own,wb", [(1, 0), (0, 1), (1, 1)])
+@pytest.mark.parametrize("xskew", [0, 1])
+def test_ws_epilogue_variants_bit_identical(m, m_waves, n, k, s, local, sync, wspec, own, wb, xskew):
+    """own (registers stand in for the chunk's own partial) and wb (write-back partials, write-through fallback) sum
+    the same partials in the same order as the plain epilogue: bit-identical output. xskew 1 makes every band look
+    split across XCCs, so the memory read-back and wb's write-through fallback run."""
     from aiter.ops.flydsl.gemm_a16w16_ws import gemm_a16w16_ws
 
     torch.manual_seed(1)
@@ -105,9 +109,9 @@ def test_ws_own_equals_lanes(m, m_waves, n, k, s, local, sync, wspec):
     w = (torch.randn(n, k, device="cuda") / k**0.5).to(torch.bfloat16)
     kw = dict(split_k=s, m_waves=m_waves, local=local, sync=sync, wspec=wspec)
     try:
-        ref = gemm_a16w16_ws(x, w, own=0, **kw)
-        got = [gemm_a16w16_ws(x, w, own=1, **kw) for _ in range(2)]
-    except (AssertionError, ValueError) as e:
+        ref = gemm_a16w16_ws(x, w, **kw)
+        got = [gemm_a16w16_ws(x, w, own=own, wb=wb, xskew=xskew, **kw) for _ in range(2)]
+    except (AssertionError, ValueError) as e:  # wb needs local=1 and sync=1
         pytest.skip(str(e))
     torch.cuda.synchronize()
     assert all(torch.equal(g, ref) for g in got)
@@ -122,8 +126,11 @@ def test_ws_name_fields():
          "k_stagger": 0, "b_non_temporal": False}
     assert ws_name_supported(p)
     assert ws_name_kwargs(p) == {"split_k": 4, "m_waves": 3, "stages": 4, "bands": 0, "bk": 64, "a_dist": 2, "local": 1,
-                                 "sync": 0, "wspec": 0, "own": 0}
+                                 "sync": 0, "wspec": 0, "own": 0, "wb": 0}
     assert ws_name_kwargs(dict(p, group_m=3))["sync"] == 1 and ws_name_kwargs(dict(p, group_m=3))["wspec"] == 1
     assert ws_name_kwargs(dict(p, group_m=5)) == dict(ws_name_kwargs(p), sync=1, own=1)
+    assert ws_name_kwargs(dict(p, group_m=15)) == dict(ws_name_kwargs(p), sync=1, wspec=1, own=1, wb=1)
+    assert ws_name_supported(dict(p, group_m=9)) and not ws_name_supported(dict(p, group_m=8))
+    assert not ws_name_supported(dict(p, group_m=9, k_waves=1))
     assert not ws_name_supported(dict(p, block_k=96)) and not ws_name_supported(dict(p, has_bias=True))
-    assert not ws_name_supported(dict(p, k_stagger=3)) and not ws_name_supported(dict(p, group_m=8))
+    assert not ws_name_supported(dict(p, k_stagger=3)) and not ws_name_supported(dict(p, group_m=16))

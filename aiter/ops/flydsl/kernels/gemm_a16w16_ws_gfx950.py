@@ -99,7 +99,7 @@ def chain_schedule(kl, dist, loads):
 
 
 @functools.lru_cache(maxsize=256)
-def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0, sync=0, wspec=0, own=0, pwb=0):
+def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0, sync=0, wspec=0, own=0, wb=0, xskew=0):
     """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument.
     sync 1: the band's ticket is taken at the start (its latency hides under the main loop) and each chunk
     publishes (launch, XCC) after its partial; one spin on those S slots both waits for the band and tells
@@ -109,9 +109,10 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
     distance (A a_dist blocks, B stages - 1).
     own 1: chunk ks sums each compute wave's fragments g with g % S == ks and keeps them in its registers: it
     stores and reads (S - 1) / S of the partials; the same sum in the same order, bit for bit.
-    pwb 1 (probe, not for tuned rows): the partials are stored write-back (sc0), so they are visible only to chunks
-    on the writer's XCC: correct while a band's chunks share one (local=1), wrong otherwise. Measures what writing
-    the partials through to memory costs."""
+    wb 1 (local=1, sync=1): the partials are stored write-back (sc0) and read from L2 when the band's S chunks
+    share an XCC (sync's slots tell); otherwise each chunk writes the same partials through from its registers and
+    the band syncs once more before reading them from memory. Saves writing the partials through to memory.
+    xskew 1 (tests only): each chunk reports XCC + ks, so no band looks co-located (the memory read-back paths)."""
     assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None, bk)
     BK = bk  # noqa: N806 (the build's K block)
@@ -133,6 +134,8 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
     assert LDS_ELEMS * 2 <= 160 * 1024, "B ring does not fit LDS"
     FR = m_waves * WMS * BNS  # 16x16 fragments a workgroup
     LOCAL = bool(local) and S > 1 and NB % 8 == 0
+    WB = bool(wb) and S > 1
+    assert not WB or (LOCAL and sync), "wb needs local=1 (bands % 8 == 0) and sync=1"
     XCD_MAP = not LOCAL and (NB * S) % 8 == 0 and 8 % S == 0
     K_BLOCKS16 = BK * 2 // 16
     A_ROWS_PER_DMA = WARP // (BK // VEC)  # rows one wave's 1 KB DMA covers
@@ -191,6 +194,8 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
         if const_expr(LOCAL or (sync and S > 1)):
             my_xcc = fx.Int32(llvm.InlineAsmOp(T.i32, [], "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID)", "=s",
                                                has_side_effects=True).result)
+            if const_expr(xskew):
+                my_xcc = (my_xcc + ks) % 8
         if const_expr(sync and S > 1):
             launch_tag = fx.Int64(0)  # 1 + this launch's index for the band (its semaphore moves by S a launch)
             if tid == 0:
@@ -386,19 +391,22 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
             ws_rsrc = _rsrc(WS, S * NB * FR * 1024)
             G = WMS * BNS  # fragments a compute wave
 
-            def store_partial():
+            def store_partial(aux):
                 for i in range_constexpr(WMS):
                     for jj in range_constexpr(BNS):
                         off = frag_off(ks, i, jj)
                         if const_expr(own):  # this chunk sums fragment g itself: an out-of-range store is dropped
                             off = (ks == (i * BNS + jj) % S).select(fx.Int32(0x3FFFFFF0 // 4), off)
-                        _bstore(c[i * BNS + jj], ws_rsrc, off, 1 if pwb else AUX_SYS)
+                        _bstore(c[i * BNS + jj], ws_rsrc, off, aux)
 
-            if const_expr(wspec):
-                if fx.Int32(wid_u) < NC:  # the loader wave has no tile
-                    store_partial()
-            else:
-                store_partial()
+            def store_all(aux):
+                if const_expr(wspec):
+                    if fx.Int32(wid_u) < NC:  # the loader wave has no tile
+                        store_partial(aux)
+                else:
+                    store_partial(aux)
+
+            store_all(1 if WB else AUX_SYS)
             if const_expr(LOCAL and not sync):
                 xs_rsrc = _rsrc(WS + S * NB * FR * 256, S * NB * 8)  # after the partials (the launcher's padding)
                 if tid == 0:
@@ -496,9 +504,25 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
                     reduce_own(aux)
 
             if const_expr(LOCAL and sync):
-                if n_colo > fx.BFloat16(S - 0.5):  # every writer on this XCC: its write-through is in this L2
+                if n_colo > fx.BFloat16(S - 0.5):  # every writer on this XCC: its partial is in this L2
                     reduce(1)
                 else:
+                    if const_expr(WB):  # write-back partials are only in their writers' L2s: write them through
+                        store_all(AUX_SYS)
+                        rocdl.s_waitcnt(vmcnt=0)
+                        rocdl.s_barrier()
+                        if tid == 0:  # second (XCC, launch) slots, after the first S * NB
+                            fx.generic_store(_global_sync_ptr(WS + S * NB * FR * 256, S * NB + band * S + ks, fx.Int64),
+                                             fx.Int64(my_xcc) * (1 << 32) + launch_tag,
+                                             memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
+                            for j in range_constexpr(S):
+                                xw = fx.Int64(-1)
+                                while xw % (1 << 32) != launch_tag:
+                                    xw = fx.generic_load(_global_sync_ptr(WS + S * NB * FR * 256, S * NB + band * S + j,
+                                                                          fx.Int64),
+                                                         memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
+                        rocdl.sched_barrier(0)
+                        rocdl.s_barrier()
                     reduce(AUX_SYS)
             elif const_expr(LOCAL):
                 n_here = fx.Int32(0)
