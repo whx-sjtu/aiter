@@ -3,6 +3,8 @@
 """BF16 weight-stream split-K decode GEMM (aiter/ops/flydsl/gemm_a16w16_ws.py): the static schedule and band
 map (CPU), and the result vs an fp32 reference on gfx950 (one rounding: split-K partials are summed in fp32)."""
 
+import os
+
 import pytest
 import torch
 
@@ -37,6 +39,26 @@ def test_bands_cover_n_once(n, k, s):
         for c in range(b0 * 16, min(b1 * 16, n)):
             cols[c] += 1
     assert set(cols) == {1}
+
+
+@pytest.mark.skipif(not os.path.exists("/opt/rocm/llvm/bin/llvm-objdump"), reason="needs llvm-objdump")
+@pytest.mark.parametrize("m,n,k,s,wm", [(240, 6016, 7168, 4, 4), (144, 7168, 3584, 2, 3), (128, 7168, 768, 1, 4)])
+def test_main_loop_registers_waited(m, n, k, s, wm, monkeypatch):
+    """The main loop's A loads are inline asm: no instruction may touch their registers before a vmcnt wait
+    covers them (the compiler does not see them land; a 512-VGPR build does copy them early)."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels.gemm_a16w16_ws_gfx950 import build_ws
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+    from aiter.ops.flydsl.kernels.ws_isa_check import check_text, disassemble
+
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    monkeypatch.setenv("ARCH", "gfx950")
+    exe = build_ws(m, n, k, s, wm, 3)
+    p = [flyc.from_c_void_p(t, 0) for t in (fx.BFloat16, fx.BFloat16, fx.BFloat16, fx.Float32, fx.Int64)]
+    _run_compiled(exe, *p, m, 0)
+    assert check_text(disassemble(exe)) == []
 
 
 def _gpu_ok():

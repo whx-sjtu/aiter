@@ -91,6 +91,8 @@ def ws_geometry(m, n, k, split_k, m_waves, bands=None):
 
 @functools.lru_cache(maxsize=256)
 def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0, red=0):
+    """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument."""
+    assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None)
     S, KL, WMS, NBLK, NB, BNS = split_k, g["kl"], g["wms"], g["nblk"], g["bands"], g["bn_steps"]
     STAGES = max(2, min(stages, KL + 1))
@@ -125,12 +127,13 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
     LdsArr = fx.Array[fx.BFloat16, LDS_ELEMS, 16]
 
     @flyc.kernel(known_block_size=[THREADS, 1, 1])
-    def gemm_ws(C: fx.Pointer, A: fx.Pointer, B: fx.Pointer, WS: fx.Pointer, SEM: fx.Pointer):
+    def gemm_ws(C: fx.Pointer, A: fx.Pointer, B: fx.Pointer, WS: fx.Pointer, SEM: fx.Pointer, M: fx.Int32):
         acc0 = arith.constant_vector(0.0, T.vec(4, T.f32))
         bf16x8 = fx.Vector.make_type(VEC, fx.BFloat16)
-        a_rsrc = _rsrc(A, m * k * 2)
+        Mr = fx.Int32(M)  # actual rows (<= the bucket m the code is built for)
+        a_rsrc = _rsrc(A, Mr * (k * 2))
         b_rsrc = _rsrc(B, n * k * 2)
-        c_rsrc = _rsrc(C, m * n * 2)
+        c_rsrc = _rsrc(C, Mr * (n * 2))
         lds = fx.SharedAllocator().allocate(LdsArr).peek().ptr
         lds_i64 = fx.Int64(fx.ptrtoint(lds))
 
@@ -168,7 +171,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
             row = m_base + i * 16 + frag_row
             for j in range_constexpr(BK // 32):
                 off = (row * k + k_begin + j * 32 + frag_k) * 2
-                a_voff.append(_as_i32((row < m).select(off, fx.Int32(0x7FFFFFF0))))  # rows >= M read zero
+                a_voff.append(_as_i32((row < Mr).select(off, fx.Int32(0x7FFFFFF0))))  # rows >= M read zero
 
         def load_a(kblk):
             """A fragments of BK block kblk: [m step][k32 step] -> bf16x8."""
@@ -289,7 +292,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
         def out_off(i, jj, row_stride, elem_base):
             mm = c_m + i * 16
             nn = jj * 16 + c_n
-            ok = (mm < m) & (nn < nrows)
+            ok = (mm < Mr) & (nn < nrows)
             return ok.select(elem_base + mm * row_stride + row0 + nn, fx.Int32(0x3FFFFFF0 // 4))
 
         def store_c(vals):
@@ -306,10 +309,10 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
         elif const_expr(S == 1):
             store_c(c)
         else:
-            ws_rsrc = _rsrc(WS, S * m * n * 4)
+            ws_rsrc = _rsrc(WS, Mr * (S * n * 4))
             for i in range_constexpr(WMS):
                 for jj in range_constexpr(BNS):
-                    _bstore(c[i * BNS + jj], ws_rsrc, out_off(i, jj, n, ks * (m * n)), AUX_SYS)
+                    _bstore(c[i * BNS + jj], ws_rsrc, out_off(i, jj, n, ks * Mr * n), AUX_SYS)
             rocdl.s_waitcnt(vmcnt=0)
             rocdl.s_barrier()
             flag = lds + (STAGES * B_STAGE)
@@ -325,17 +328,17 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                                           memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
             rocdl.sched_barrier(0)
             rocdl.s_barrier()
-            RS = (m + S - 1) // S
+            RS = (Mr + (S - 1)) // S
             C4 = BN // 4
             r_lo = ks * RS
-            for q in range_constexpr((RS * C4 + THREADS - 1) // THREADS):
+            for q in range_constexpr(((m + S - 1) // S * C4 + THREADS - 1) // THREADS):
                 e = fx.Int32(q * THREADS + tid)
                 rr = r_lo + e // C4
                 cc = e % C4 * 4
-                ok = (e < RS * C4) & (rr < m) & (rr < r_lo + RS) & (cc < nrows)
+                ok = (e < RS * C4) & (rr < Mr) & (rr < r_lo + RS) & (cc < nrows)
                 rsum = None
                 for j in range_constexpr(S):
-                    off = ok.select((j * m * n + rr * n + row0 + cc) * 4, fx.Int32(0x3FFFFFF0))
+                    off = ok.select((Mr * (j * n) + rr * n + row0 + cc) * 4, fx.Int32(0x3FFFFFF0))
                     rv = rocdl_d.RawPtrBufferLoadOp(T.vec(4, T.f32), ws_rsrc, fx.arith.unwrap(off), fx.arith.unwrap(fx.Int32(0)),
                                                     aux=ir.IntegerAttr.get(T.i32, AUX_SYS)).result
                     rsum = rv if rsum is None else std_arith.AddFOp(rsum, rv).result
@@ -356,7 +359,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                         for j in range_constexpr(S):
                             v = rocdl_d.RawPtrBufferLoadOp(
                                 T.vec(4, T.f32), ws_rsrc,
-                                fx.arith.unwrap(out_off(i, jj, n, fx.Int32(j * m * n)) * 4),
+                                fx.arith.unwrap(out_off(i, jj, n, Mr * (j * n)) * 4),
                                 fx.arith.unwrap(fx.Int32(0)), aux=ir.IntegerAttr.get(T.i32, AUX_SYS)).result
                             v = (ks == j).select(c[i * BNS + jj], v)  # own partial from registers
                             acc = v if acc is None else std_arith.AddFOp(acc, v).result
@@ -364,8 +367,9 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                 store_c(out)
 
     @flyc.jit
-    def launch(C: fx.Pointer, A: fx.Pointer, B: fx.Pointer, WS: fx.Pointer, SEM: fx.Pointer, stream: fx.Stream):
-        gemm_ws(C, A, B, WS, SEM).launch(grid=(NB * S, 1, 1), block=(THREADS, 1, 1), stream=stream)
+    def launch(C: fx.Pointer, A: fx.Pointer, B: fx.Pointer, WS: fx.Pointer, SEM: fx.Pointer, M: fx.Int32,
+               stream: fx.Stream):
+        gemm_ws(C, A, B, WS, SEM, M).launch(grid=(NB * S, 1, 1), block=(THREADS, 1, 1), stream=stream)
 
     launch.compile_hints = {
         "llvm_options": {

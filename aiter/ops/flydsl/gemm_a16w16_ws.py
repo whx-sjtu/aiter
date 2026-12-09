@@ -60,7 +60,8 @@ def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=3, bands=0, c
         raise ValueError("ws GEMM out must be a contiguous BF16 [M, N]")
     stream = torch.cuda.current_stream(a.device)
     ws, sem = _ws_buffers(stream, a.device, n, split_k) if split_k > 1 else (out, out)
-    exe = build_ws(m, n, k, split_k, m_waves, stages, bands, c_aux, xmap, dbg, red)  # dbg: timing probes only
+    # one build per 16-row bucket (the tuned lookup's granularity), M is a launch argument
+    exe = build_ws(-(-m // 16) * 16, n, k, split_k, m_waves, stages, bands, c_aux, xmap, dbg, red)  # dbg: probes
     _run_compiled(exe, ptr_arg(out, fx.BFloat16), ptr_arg(a, fx.BFloat16), ptr_arg(b, fx.BFloat16),
-                  ptr_arg(ws, fx.Float32), ptr_arg(sem, fx.Int64), fx.Stream(stream))
+                  ptr_arg(ws, fx.Float32), ptr_arg(sem, fx.Int64), m, fx.Stream(stream))
     return out
