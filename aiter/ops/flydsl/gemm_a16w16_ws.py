@@ -54,7 +54,7 @@ def ws_name_kwargs(params):
 
 
 def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=4, bands=0, bk=64, a_dist=2, local=0, sync=0,
-                   wspec=0):
+                   wspec=0, own=0):
     """out[M, N] = a[M, K] @ b[N, K]^T, BF16 in and out, fp32 accumulation, one rounding."""
     if get_gfx() != "gfx950" or torch.cuda.get_device_properties(a.device).multi_processor_count != 256:
         raise ValueError("ws GEMM requires gfx950 with 256 CUs")
@@ -71,7 +71,7 @@ def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=4, bands=0, b
     stream = torch.cuda.current_stream(a.device)
     ws, sem = _ws_buffers(stream, a.device, n, split_k) if split_k > 1 else (out, out)
     # one build per 16-row bucket (the tuned lookup's granularity), M is a launch argument
-    exe = build_ws(-(-m // 16) * 16, n, k, split_k, m_waves, stages, bands, bk, a_dist, local, sync, wspec)
+    exe = build_ws(-(-m // 16) * 16, n, k, split_k, m_waves, stages, bands, bk, a_dist, local, sync, wspec, own)
     _run_compiled(exe, ptr_arg(out, fx.BFloat16), ptr_arg(a, fx.BFloat16), ptr_arg(b, fx.BFloat16),
                   ptr_arg(ws, fx.Float32), ptr_arg(sem, fx.Int64), m, fx.Stream(stream))
     return out

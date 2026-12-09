@@ -42,9 +42,10 @@ def test_bands_cover_n_once(n, k, s):
 
 
 @pytest.mark.skipif(not os.path.exists("/opt/rocm/llvm/bin/llvm-objdump"), reason="needs llvm-objdump")
-@pytest.mark.parametrize("m,n,k,s,wm,local,wspec", [(144, 6016, 7168, 4, 3, 1, 0), (176, 6284, 7168, 4, 4, 1, 1),
-                                                     (128, 3808, 7168, 4, 4, 0, 0), (128, 7168, 3584, 4, 4, 1, 1)])
-def test_main_loop_registers_waited(m, n, k, s, wm, local, wspec, monkeypatch):
+@pytest.mark.parametrize("m,n,k,s,wm,local,wspec,own", [(144, 6016, 7168, 4, 3, 1, 0, 0), (176, 6284, 7168, 4, 4, 1, 1, 0),
+                                                         (128, 3808, 7168, 4, 4, 0, 0, 0), (128, 7168, 3584, 4, 4, 1, 1, 0),
+                                                         (144, 6016, 7168, 4, 3, 1, 0, 1), (240, 6016, 7168, 4, 4, 1, 1, 1)])
+def test_main_loop_registers_waited(m, n, k, s, wm, local, wspec, own, monkeypatch):
     """The loads are inline asm: no instruction may touch a register before a vmcnt wait covers its load."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
@@ -55,7 +56,7 @@ def test_main_loop_registers_waited(m, n, k, s, wm, local, wspec, monkeypatch):
 
     monkeypatch.setenv("COMPILE_ONLY", "1")
     monkeypatch.setenv("ARCH", "gfx950")
-    exe = build_ws(m, n, k, s, wm, 4, 0, 64, 2, local, 1, wspec)
+    exe = build_ws(m, n, k, s, wm, 4, 0, 64, 2, local, 1, wspec, own)
     p = [flyc.from_c_void_p(t, 0) for t in (fx.BFloat16, fx.BFloat16, fx.BFloat16, fx.Float32, fx.Int64)]
     _run_compiled(exe, *p, m, 0)
     assert check_text(disassemble(exe)) == []
@@ -89,6 +90,27 @@ def test_ws_matches_fp32(m, m_waves, n, k, s, local, sync, wspec):
     err = (outs[0].float() - ref).norm() / ref.norm()
     assert err <= 1.05 * one, (err.item(), one.item())  # fp32 partials, one rounding
     assert all(torch.equal(o, outs[0]) for o in outs)  # fixed-order reduction: deterministic
+
+
+@pytest.mark.skipif(not _gpu_ok(), reason="gfx950 with 256 CUs")
+@pytest.mark.parametrize("m,m_waves", [(144, 3), (240, 4), (37, 1)])
+@pytest.mark.parametrize("n,k,s", [(6016, 7168, 4), (7168, 3584, 2), (3808, 7168, 4)])
+@pytest.mark.parametrize("local,sync,wspec", [(0, 0, 0), (1, 0, 0), (1, 1, 1)])
+def test_ws_own_equals_lanes(m, m_waves, n, k, s, local, sync, wspec):
+    """own=1 sums the same partials in the same order as the lane-spread reduction: bit-identical output."""
+    from aiter.ops.flydsl.gemm_a16w16_ws import gemm_a16w16_ws
+
+    torch.manual_seed(1)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w = (torch.randn(n, k, device="cuda") / k**0.5).to(torch.bfloat16)
+    kw = dict(split_k=s, m_waves=m_waves, local=local, sync=sync, wspec=wspec)
+    try:
+        ref = gemm_a16w16_ws(x, w, own=0, **kw)
+        got = [gemm_a16w16_ws(x, w, own=1, **kw) for _ in range(2)]
+    except (AssertionError, ValueError) as e:
+        pytest.skip(str(e))
+    torch.cuda.synchronize()
+    assert all(torch.equal(g, ref) for g in got)
 
 
 def test_ws_name_fields():

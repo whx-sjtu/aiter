@@ -99,14 +99,16 @@ def chain_schedule(kl, dist, loads):
 
 
 @functools.lru_cache(maxsize=256)
-def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0, sync=0, wspec=0):
+def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0, sync=0, wspec=0, own=0):
     """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument.
     sync 1: the band's ticket is taken at the start (its latency hides under the main loop) and each chunk
     publishes (launch, XCC) after its partial; one spin on those S slots both waits for the band and tells
     whether it shares an XCC (sync 0: ticket after the partial, spin on the count, then read the XCC ids).
     wspec 1: one extra wave issues every B DMA; the m_waves compute waves issue only their A DMAs, so their
     vmcnt no longer waits behind B's HBM loads (loads return in order a wave) and both streams run their own
-    distance (A a_dist blocks, B stages - 1)."""
+    distance (A a_dist blocks, B stages - 1).
+    own 1: chunk ks sums each compute wave's fragments g with g % S == ks and keeps them in its registers: it
+    stores and reads (S - 1) / S of the partials; the same sum in the same order, bit for bit."""
     assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None, bk)
     BK = bk  # noqa: N806 (the build's K block)
@@ -379,10 +381,15 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
                     _bstore(Vector(c[i * BNS + jj]).to(fx.BFloat16), c_rsrc, out_off(i, jj), 0)
         else:
             ws_rsrc = _rsrc(WS, S * NB * FR * 1024)
+            G = WMS * BNS  # fragments a compute wave
+
             def store_partial():
                 for i in range_constexpr(WMS):
                     for jj in range_constexpr(BNS):
-                        _bstore(c[i * BNS + jj], ws_rsrc, frag_off(ks, i, jj), AUX_SYS)
+                        off = frag_off(ks, i, jj)
+                        if const_expr(own):  # this chunk sums fragment g itself: an out-of-range store is dropped
+                            off = (ks == (i * BNS + jj) % S).select(fx.Int32(0x3FFFFFF0 // 4), off)
+                        _bstore(c[i * BNS + jj], ws_rsrc, off, AUX_SYS)
 
             if const_expr(wspec):
                 if fx.Int32(wid_u) < NC:  # the loader wave has no tile
@@ -449,11 +456,47 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
                         fsum = std_arith.AddFOp(fsum, vals[q * S + j]).result
                     _bstore(Vector(fsum).to(fx.BFloat16), c_rsrc, ok.select(mm * n + row0 + nn, fx.Int32(0x3FFFFFF0 // 4)), 0)
 
+            def reduce_own(aux):
+                # fragments g = ks + r * S of this wave: the other chunks' partials (chunk ks's own load is out of
+                # range and reads nothing; its registers stand in), summed in chunk order as reduce_lanes does
+                R = (G + S - 1) // S
+                vals, mine = [], []
+                for r in range_constexpr(R):
+                    g = ks + r * S
+                    for j in range_constexpr(S):
+                        f = ((band + j * NB) * FR + fx.Int32(wid_u) * G + g) * 256 + lane * 4
+                        off = ((g < G) & (ks != j)).select(f * 4, fx.Int32(0x7FFFFFF0))
+                        vals.append(rocdl_d.RawPtrBufferLoadOp(T.vec(4, T.f32), ws_rsrc, fx.arith.unwrap(off),
+                                                               fx.arith.unwrap(fx.Int32(0)), aux=ir.IntegerAttr.get(T.i32, aux)).result)
+                    v = c[r * S]
+                    for t in range_constexpr(1, S):
+                        if const_expr(r * S + t < G):
+                            v = std_arith.SelectOp(fx.arith.unwrap(ks == t), c[r * S + t], v).result
+                    mine.append(v)
+                rocdl.sched_barrier(0)
+                for r in range_constexpr(R):
+                    g = ks + r * S
+                    fsum = None
+                    for j in range_constexpr(S):
+                        v = std_arith.SelectOp(fx.arith.unwrap(ks == j), mine[r], vals[r * S + j]).result
+                        fsum = v if j == 0 else std_arith.AddFOp(fsum, v).result
+                    off = (g < G).select(out_off(g // BNS, g % BNS), fx.Int32(0x3FFFFFF0 // 4))
+                    _bstore(Vector(fsum).to(fx.BFloat16), c_rsrc, off, 0)
+
+            def reduce(aux):
+                if const_expr(not own):
+                    reduce_lanes(aux)
+                elif const_expr(wspec):
+                    if fx.Int32(wid_u) < NC:  # the loader wave has no fragments
+                        reduce_own(aux)
+                else:
+                    reduce_own(aux)
+
             if const_expr(LOCAL and sync):
                 if n_colo > fx.BFloat16(S - 0.5):  # every writer on this XCC: its write-through is in this L2
-                    reduce_lanes(1)
+                    reduce(1)
                 else:
-                    reduce_lanes(AUX_SYS)
+                    reduce(AUX_SYS)
             elif const_expr(LOCAL):
                 n_here = fx.Int32(0)
                 for j in range_constexpr(S):
@@ -462,11 +505,11 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
                     n_here = n_here + (fx.Int32(xv) == my_xcc).select(fx.Int32(1), fx.Int32(0))
                 n_u = fx.Int32(rocdl.readfirstlane(T.i32, _as_i32(n_here)))
                 if n_u == S:  # every writer on this XCC: its write-through left the lines in this L2
-                    reduce_lanes(1)
+                    reduce(1)
                 else:
-                    reduce_lanes(AUX_SYS)
+                    reduce(AUX_SYS)
             else:
-                reduce_lanes(AUX_SYS)
+                reduce(AUX_SYS)
 
     @flyc.jit
     def launch(C: fx.Pointer, A: fx.Pointer, B: fx.Pointer, WS: fx.Pointer, SEM: fx.Pointer, M: fx.Int32,

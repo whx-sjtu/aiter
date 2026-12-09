@@ -89,13 +89,16 @@ def _check(ins):
         else:
             ops = code[len(op):]
             used = regs(ops)
+            is_load = op.startswith(("buffer_load", "global_load", "flat_load")) and " lds" not in code
+            if is_load:  # a load into registers another load still fills: VMEM returns in order, the later wins
+                used -= regs(ops.strip().split(",")[0])
             inflight = set().union(*pending) if pending else set()
             hit = used & inflight
             if hit:
                 bad.append((hex(addr or 0), code, sorted(hit)[:4]))
             if VMEM.match(op):
                 dest = set()
-                if op.startswith(("buffer_load", "global_load", "flat_load")) and " lds" not in code:
+                if is_load:
                     first = ops.strip().split(",")[0]
                     dest = regs(first)
                 elif "atomic" in op and " sc0" in code:  # returning atomic
