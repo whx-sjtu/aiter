@@ -462,18 +462,27 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
             u_hi = (ks * US + US < FR * WARP).select(ks * US + US, fx.Int32(FR * WARP))
 
             def reduce_lanes(aux):
-                for q in range_constexpr((US + THREADS - 1) // THREADS):
+                # every load first, then the sums and stores: one memory latency, not one per lane group
+                # (the stores to C may alias the loads for the compiler, which then serialised them; dg-sweep 12-09)
+                QN = (US + THREADS - 1) // THREADS
+                lanes, vals = [], []
+                for q in range_constexpr(QN):
                     u = ks * US + q * THREADS + fx.Int32(tid)
                     f, ul = u // WARP, u % WARP
+                    lanes.append((u, f, ul))
+                    for j in range_constexpr(S):
+                        off = (u < u_hi).select((((j * NB + band) * FR + f) * 256 + ul * 4) * 4, fx.Int32(0x7FFFFFF0))
+                        vals.append(rocdl_d.RawPtrBufferLoadOp(T.vec(4, T.f32), ws_rsrc, fx.arith.unwrap(off),
+                                                               fx.arith.unwrap(fx.Int32(0)), aux=ir.IntegerAttr.get(T.i32, aux)).result)
+                rocdl.sched_barrier(0)
+                for q in range_constexpr(QN):
+                    u, f, ul = lanes[q]
                     mm = f // (WMS * BNS) * (WMS * 16) + f // BNS % WMS * 16 + ul % 16
                     nn = f % BNS * 16 + ul // 16 * 4
                     ok = (u < u_hi) & (mm < Mr) & (nn < nrows)
-                    fsum = None
-                    for j in range_constexpr(S):
-                        off = (u < u_hi).select((((j * NB + band) * FR + f) * 256 + ul * 4) * 4, fx.Int32(0x7FFFFFF0))
-                        fv = rocdl_d.RawPtrBufferLoadOp(T.vec(4, T.f32), ws_rsrc, fx.arith.unwrap(off),
-                                                        fx.arith.unwrap(fx.Int32(0)), aux=ir.IntegerAttr.get(T.i32, aux)).result
-                        fsum = fv if fsum is None else std_arith.AddFOp(fsum, fv).result
+                    fsum = vals[q * S]
+                    for j in range_constexpr(1, S):
+                        fsum = std_arith.AddFOp(fsum, vals[q * S + j]).result
                     _bstore(Vector(fsum).to(fx.BFloat16), c_rsrc, ok.select(mm * n + row0 + nn, fx.Int32(0x3FFFFFF0 // 4)),
                             c_aux)
 
