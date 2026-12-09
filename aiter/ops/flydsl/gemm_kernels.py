@@ -18,6 +18,7 @@ from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .gemm_a16w16_band import band_stream_name_supported, gemm_a16w16_band
 from .gemm_a16w16_gfx1250 import gemm_a16w16 as gemm_a16w16_gfx1250
+from .gemm_a16w16_ws import gemm_a16w16_ws, ws_name_supported
 from .kernels.gemm_a16w16_gfx950 import (
     SPLIT_K_SEMAPHORE_MAX_LEN,
     gemm_a16w16,
@@ -43,7 +44,7 @@ _HGEMM_KERNEL_RE = re.compile(
     r"x(?P<stages>\d+)_ks(?P<split_k>\d+)_"
     r"w(?P<m_waves>\d+)x(?P<n_waves>\d+)x(?P<k_waves>\d+)_"
     r"bias(?P<has_bias>[01])_ktail(?P<has_k_tail>[01])_"
-    r"gm(?P<group_m>\d+)(?:_stg(?P<k_stagger>\d+))?(?P<b_non_temporal>_bnt)?_p(?P<policy>ft|ht|hti|sk|bs|tdm|tdmi|tdma|tdmia)_"
+    r"gm(?P<group_m>\d+)(?:_stg(?P<k_stagger>\d+))?(?P<b_non_temporal>_bnt)?_p(?P<policy>ft|ht|hti|sk|bs|ws|tdm|tdmi|tdma|tdmia)_"
     r"(?P<target_gfx>gfx[0-9a-z]+(?:-[0-9a-z]+)*)$"
 )
 
@@ -204,6 +205,8 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
         params.update(interleave=interleave, split_k_atomic=atomic)
     if policy == "bs" and not band_stream_name_supported(params):
         return None
+    if policy == "ws" and not ws_name_supported(params):
+        return None
     return params
 
 
@@ -266,7 +269,7 @@ def flydsl_hgemm(
     rather than silently selecting a different kernel.
     """
 
-    if policy not in ("ft", "ht", "hti", SKINNY_POLICY, "bs", *TDM_POLICIES):
+    if policy not in ("ft", "ht", "hti", SKINNY_POLICY, "bs", "ws", *TDM_POLICIES):
         raise ValueError(f"Unsupported FlyDSL HGEMM policy: {policy!r}")
     launch_stream = (
         torch.cuda.current_stream(device=a.device) if stream is None else stream
@@ -321,6 +324,15 @@ def flydsl_hgemm(
                 split_k_atomic=atomic,
                 stream=launch_stream,
             )
+    if policy == "ws":
+        # Weight-stream split-K (gemm_a16w16_ws.py): the name's t<256>x<bands>x128x<stages>_ks<split_k>
+        # _w<m_waves>x1x1; bands 0 = 256 // split_k. Contiguous copies first, as on the FT path.
+        if bias is not None or out_dtype not in (None, a.dtype):
+            raise ValueError("ws HGEMM has no bias and writes the input dtype")
+        with torch.cuda.stream(launch_stream):
+            a = a if a.is_contiguous() else a.contiguous()
+            b = b if b.is_contiguous() else b.contiguous()
+            return gemm_a16w16_ws(a, b, out, split_k=split_k, m_waves=m_waves, stages=stages, bands=block_n)
     if policy == "bs":
         # A tuned row can serve strided inputs too. Preserve the legacy
         # public HGEMM normalization; only the device kernel requires

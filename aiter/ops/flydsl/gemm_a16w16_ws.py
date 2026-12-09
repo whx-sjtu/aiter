@@ -25,6 +25,25 @@ def _ws_buffers(stream, device, n, split_k):
     return ws, sem
 
 
+def ws_name_supported(params):
+    """Tuned-name fields a ws row may carry: t256x<bands>x128x<stages>_ks<split_k>_w<m_waves>x1x1, BF16 in
+    and out, no bias, gm0, gfx950. M, N and K are checked at launch (ws_geometry)."""
+    return (
+        params["dtype"] == params["out_dtype"] == "bf16"
+        and params["target_gfx"] == "gfx950"
+        and not params["has_bias"]
+        and params["block_m"] == 256
+        and params["block_k"] == 128
+        and params["n_waves"] == params["k_waves"] == 1
+        and 1 <= params["m_waves"] <= 16
+        and params["split_k"] >= 1
+        and params["stages"] >= 2
+        and params["group_m"] == 0
+        and not params["k_stagger"]
+        and not params["b_non_temporal"]
+    )
+
+
 def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=3, bands=0, c_aux=0):
     """out[M, N] = a[M, K] @ b[N, K]^T, BF16 in and out, fp32 accumulation, one rounding."""
     if get_gfx() != "gfx950" or torch.cuda.get_device_properties(a.device).multi_processor_count != 256:

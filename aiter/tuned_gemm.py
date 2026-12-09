@@ -764,12 +764,13 @@ def flydsl_gemm(
     fused_bias = None
     if (
         not skinny
+        and flydsl_config["policy"] != "ws"  # no bias epilogue: added after, as for skinny
         and bias is not None
         and (otype is None or otype == inp.dtype)
         and bias.dtype == inp.dtype
     ):
         fused_bias = bias
-    if skinny or flydsl_config["policy"] in ("bs", *flydsl_gemm_kernels.TDM_POLICIES):
+    if skinny or flydsl_config["policy"] in ("bs", "ws", *flydsl_gemm_kernels.TDM_POLICIES):
         policy = flydsl_config["policy"]
     else:
         policy = "ht" if flydsl_config["use_half_tile_interleaved"] else "ft"
