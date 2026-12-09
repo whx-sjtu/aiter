@@ -28,7 +28,7 @@ def _ws_buffers(stream, device, n, split_k):
 
 def ws_name_supported(params):
     """Tuned-name fields of a ws row: t256x<bands>x<bk>x<stages>_ks<split_k>_w<m_waves>x<a_dist>x<local + 1>
-    _gm<sync + 2 wspec>, BF16 in and out, no bias, gfx950. M, N, K are checked at launch."""
+    _gm<sync + 2 wspec + 4 own>, BF16 in and out, no bias, gfx950. M, N, K are checked at launch."""
     return (
         params["dtype"] == params["out_dtype"] == "bf16"
         and params["target_gfx"] == "gfx950"
@@ -40,7 +40,7 @@ def ws_name_supported(params):
         and 1 <= params["m_waves"] <= 16
         and params["split_k"] >= 1
         and params["stages"] >= 2
-        and params["group_m"] in (0, 1, 2, 3)
+        and 0 <= params["group_m"] <= 7
         and not params["k_stagger"]
         and not params["b_non_temporal"]
     )
@@ -50,7 +50,8 @@ def ws_name_kwargs(params):
     """gemm_a16w16_ws keyword arguments a ws tuned name stands for (see ws_name_supported)."""
     return {"split_k": params["split_k"], "m_waves": params["m_waves"], "stages": params["stages"],
             "bands": params["block_n"], "bk": params["block_k"], "a_dist": params["n_waves"],
-            "local": params["k_waves"] - 1, "sync": params["group_m"] & 1, "wspec": params["group_m"] >> 1}
+            "local": params["k_waves"] - 1, "sync": params["group_m"] & 1, "wspec": params["group_m"] >> 1 & 1,
+            "own": params["group_m"] >> 2 & 1}
 
 
 def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=4, bands=0, bk=64, a_dist=2, local=0, sync=0,

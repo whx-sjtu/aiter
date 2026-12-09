@@ -122,7 +122,8 @@ def test_ws_name_fields():
          "k_stagger": 0, "b_non_temporal": False}
     assert ws_name_supported(p)
     assert ws_name_kwargs(p) == {"split_k": 4, "m_waves": 3, "stages": 4, "bands": 0, "bk": 64, "a_dist": 2, "local": 1,
-                                 "sync": 0, "wspec": 0}
+                                 "sync": 0, "wspec": 0, "own": 0}
     assert ws_name_kwargs(dict(p, group_m=3))["sync"] == 1 and ws_name_kwargs(dict(p, group_m=3))["wspec"] == 1
+    assert ws_name_kwargs(dict(p, group_m=5)) == dict(ws_name_kwargs(p), sync=1, own=1)
     assert not ws_name_supported(dict(p, block_k=96)) and not ws_name_supported(dict(p, has_bias=True))
-    assert not ws_name_supported(dict(p, k_stagger=3)) and not ws_name_supported(dict(p, group_m=4))
+    assert not ws_name_supported(dict(p, k_stagger=3)) and not ws_name_supported(dict(p, group_m=8))
