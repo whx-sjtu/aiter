@@ -96,10 +96,12 @@ def ws_geometry(m, n, k, split_k, m_waves, bands=None, bk=BK):
 
 @functools.lru_cache(maxsize=256)
 def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0, red=0, a_aux=AUX_A, b_aux=AUX_B,
-             plt=0, a_lds=0, bk=BK, a_dist=1):
+             plt=0, a_lds=0, bk=BK, a_dist=1, kst=0):
     """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument.
     dbg (timing probes, wrong results): bit 1 no epilogue, 2 no MFMA, 4 no A loads, 8 no B DMA,
-    16 (with 1) the XCC id of each workgroup as int32 at WS[pid] instead of the sum."""
+    16 (with 1) the XCC id of each workgroup as int32 at WS[pid] instead of the sum.
+    kst: the workgroups that share a K chunk start their K loop kst blocks apart (wrapping), so they do not all
+    read the same A lines at once; each output keeps one fixed (rotated) summation order."""
     assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None, bk)
     BK = bk  # noqa: N806 (the build's K block)
@@ -165,6 +167,13 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
         row0 = blk0 * 16
         nrows = (blk1 * 16 < n).select(blk1 * 16, fx.Int32(n)) - row0  # columns of C this band owns
         k_begin = ks * (KL * BK)
+        if const_expr(kst):
+            rot = ((pid // 8 if XCD_MAP else pid // S) * kst) % KL
+
+        def kbyte(kblk):  # byte offset of (logical) block kblk inside the chunk: the stagger rotates it
+            if const_expr(kst):
+                return fx.arith.unwrap(fx.Int32((fx.Int32(kblk) + rot) % KL * (BK * 2)))
+            return fx.arith.unwrap(fx.Int32(kblk * (BK * 2)))
         wid_u = rocdl.readfirstlane(T.i32, _as_i32(wid))
         m_base = fx.Int32(wid_u) * (WMS * 16)
         frag_row = lane % 16
@@ -201,7 +210,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
             # wave-uniform (readfirstlane'd wave id): the LDS DMA base goes to m0
             slot = fx.Int64((fx.Int32(kblk) % (D + 1) * m_waves + fx.Int32(wid_u)) * (A_W * 2))
             ptr = _lds_ptr3(a_base_i64, slot)
-            soff = fx.arith.unwrap(fx.Int32(kblk * (BK * 2)))
+            soff = kbyte(kblk)
             for q in range_constexpr(A_LOADS):
                 llvm.InlineAsmOp(None, [ptr, fx.arith.unwrap(a_dvoff[q]), a_rsrc, soff],
                                  "s_mov_b32 m0, $0\n\tbuffer_load_dwordx4 $1, $2, $3 offen" + _cpol(a_aux) + " lds",
@@ -224,7 +233,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
             if const_expr(dbg & 4):  # dbg bit 4: no A loads (zeros)
                 z = arith.constant_vector(0.0, T.vec(VEC, T.bf16))
                 return [[z] * (BK // 32) for _ in range(WMS)]
-            soff = fx.arith.unwrap(fx.Int32(kblk * (BK * 2)))
+            soff = kbyte(kblk)
             out = []
             for i in range_constexpr(WMS):
                 r = []
@@ -252,7 +261,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                 return
             st_off = arith.index_cast(T.i64, fx.Index(stage) * (B_STAGE * 2))
             ptr = _gep(_lds_ptr3(lds_i64, fx.Int64(st_off)), warp_off)
-            soff = fx.arith.unwrap(fx.Int32(kblk * (BK * 2)))
+            soff = kbyte(kblk)
             for ii in range_constexpr(B_LOADS):
                 llvm.InlineAsmOp(None, [ptr, fx.arith.unwrap(b_voff[ii]), b_rsrc, soff],
                                  "s_mov_b32 m0, $0\n\tbuffer_load_dwordx4 $1, $2, $3 offen" + _cpol(b_aux) + " lds",
