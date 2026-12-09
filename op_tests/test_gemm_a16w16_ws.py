@@ -72,7 +72,8 @@ def _gpu_ok():
 @pytest.mark.skipif(not _gpu_ok(), reason="gfx950 with 256 CUs")
 @pytest.mark.parametrize("m,m_waves", [(144, 3), (240, 4)])
 @pytest.mark.parametrize("bk,stages,a_dist", [(64, 3, 1), (64, 4, 2), (128, 3, 1)])
-def test_ws_a_lds_matches_fp32(m, m_waves, bk, stages, a_dist):
+@pytest.mark.parametrize("kst,local", [(0, 0), (3, 0), (3, 1)])
+def test_ws_a_lds_matches_fp32(m, m_waves, bk, stages, a_dist, kst, local):
     from aiter.ops.flydsl.gemm_a16w16_ws import gemm_a16w16_ws
 
     n, k = 6016, 7168
@@ -81,7 +82,8 @@ def test_ws_a_lds_matches_fp32(m, m_waves, bk, stages, a_dist):
     w = (torch.randn(n, k, device="cuda") / k**0.5).to(torch.bfloat16)
     ref = x.float() @ w.float().t()
     try:
-        o = gemm_a16w16_ws(x, w, split_k=4, m_waves=m_waves, stages=stages, a_lds=1, bk=bk, a_dist=a_dist, plt=1, red=1)
+        o = gemm_a16w16_ws(x, w, split_k=4, m_waves=m_waves, stages=stages, a_lds=1, bk=bk, a_dist=a_dist, plt=1, red=1,
+                           kst=kst, local=local)
     except AssertionError:
         pytest.skip("ring does not fit LDS")
     torch.cuda.synchronize()

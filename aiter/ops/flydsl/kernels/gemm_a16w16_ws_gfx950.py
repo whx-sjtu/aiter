@@ -96,12 +96,15 @@ def ws_geometry(m, n, k, split_k, m_waves, bands=None, bk=BK):
 
 @functools.lru_cache(maxsize=256)
 def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0, red=0, a_aux=AUX_A, b_aux=AUX_B,
-             plt=0, a_lds=0, bk=BK, a_dist=1, kst=0):
+             plt=0, a_lds=0, bk=BK, a_dist=1, kst=0, local=0):
     """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument.
     dbg (timing probes, wrong results): bit 1 no epilogue, 2 no MFMA, 4 no A loads, 8 no B DMA,
     16 (with 1) the XCC id of each workgroup as int32 at WS[pid] instead of the sum.
     kst: the workgroups that share a K chunk start their K loop kst blocks apart (wrapping), so they do not all
-    read the same A lines at once; each output keeps one fixed (rotated) summation order."""
+    read the same A lines at once; each output keeps one fixed (rotated) summation order.
+    local (with plt 1, red 1): all S chunks of a band go to workgroups pid % 8 apart by 8 (one XCD when the
+    dispatcher keeps xcc = pid % 8); every chunk publishes its XCC id with its (write-through) partial, and a
+    chunk whose band's S writers all ran on its own XCC reads the partials from L2, otherwise from memory."""
     assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None, bk)
     BK = bk  # noqa: N806 (the build's K block)
@@ -120,7 +123,8 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
     A_RING = (D + 1) * m_waves * WMS * 16 * BK if a_lds else 0  # a_lds: each wave's rows, D + 1 blocks
     LDS_ELEMS = STAGES * B_STAGE + A_RING + 8  # + a flag word (the last-arrival broadcast)
     assert LDS_ELEMS * 2 <= 160 * 1024, "B ring does not fit LDS"
-    XCD_MAP = bool(xmap) and (NB * S) % 8 == 0 and 8 % S == 0
+    LOCAL = bool(local) and S > 1 and NB % 8 == 0 and plt == 1 and red == 1
+    XCD_MAP = bool(xmap) and not LOCAL and (NB * S) % 8 == 0 and 8 % S == 0
     K_BLOCKS16 = BK * 2 // 16
     A_ROWS_PER_DMA = WARP // (BK // VEC)  # a_lds: rows one wave's 1 KB DMA covers
     A_LOADS = WMS * 16 // A_ROWS_PER_DMA if a_lds else WMS * (BK // 32)
@@ -155,7 +159,10 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
         wid = tid // WARP
         lane = fx.Int32(tid % WARP)
         pid = fx.Int32(fx.block_idx.x)
-        if const_expr(XCD_MAP):  # XCD x = pid % 8 keeps one K chunk: its share of A stays in its L2
+        if const_expr(LOCAL):  # a band's S chunks 8 apart: one XCD (pid % 8) holds all of them
+            ks = pid // 8 % S
+            band = pid // (8 * S) * 8 + pid % 8
+        elif const_expr(XCD_MAP):  # XCD x = pid % 8 keeps one K chunk: its share of A stays in its L2
             xcd = pid % 8
             ks = xcd % S
             band = pid // 8 * (8 // S) + xcd // S
@@ -168,7 +175,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
         nrows = (blk1 * 16 < n).select(blk1 * 16, fx.Int32(n)) - row0  # columns of C this band owns
         k_begin = ks * (KL * BK)
         if const_expr(kst):
-            rot = ((pid // 8 if XCD_MAP else pid // S) * kst) % KL
+            rot = ((pid // (8 * S) if LOCAL else pid // 8 if XCD_MAP else pid // S) * kst) % KL
 
         def kbyte(kblk):  # byte offset of (logical) block kblk inside the chunk: the stagger rotates it
             if const_expr(kst):
@@ -397,6 +404,12 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                         _bstore(c[i * BNS + jj], ws_rsrc, out_off(i, jj, n, ks * Mr * n), AUX_SYS)
                     else:
                         _bstore(c[i * BNS + jj], ws_rsrc, frag_off(ks, i, jj), AUX_SYS)
+            if const_expr(LOCAL):
+                my_xcc = fx.Int32(llvm.InlineAsmOp(T.i32, [], "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID)", "=s",
+                                                   has_side_effects=True).result)
+                xs_rsrc = _rsrc(WS + S * NB * FR * 256, S * NB * 8)  # after the partials (the launcher's padding)
+                if tid == 0:
+                    _bstore(fx.Vector.from_elements([my_xcc, my_xcc], fx.Int32), xs_rsrc, (band * S + ks) * 2, AUX_SYS)
             rocdl.s_waitcnt(vmcnt=0)
             rocdl.s_barrier()
             flag = lds + (STAGES * B_STAGE)
@@ -412,19 +425,36 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
             rocdl.s_barrier()
             US = (FR * WARP + S - 1) // S
             u_hi = (ks * US + US < FR * WARP).select(ks * US + US, fx.Int32(FR * WARP))
-            for q in range_constexpr((US + THREADS - 1) // THREADS):
-                u = ks * US + q * THREADS + fx.Int32(tid)
-                f, ul = u // WARP, u % WARP
-                mm = f // (WMS * BNS) * (WMS * 16) + f // BNS % WMS * 16 + ul % 16
-                nn = f % BNS * 16 + ul // 16 * 4
-                ok = (u < u_hi) & (mm < Mr) & (nn < nrows)
-                fsum = None
+
+            def reduce_lanes(aux):
+                for q in range_constexpr((US + THREADS - 1) // THREADS):
+                    u = ks * US + q * THREADS + fx.Int32(tid)
+                    f, ul = u // WARP, u % WARP
+                    mm = f // (WMS * BNS) * (WMS * 16) + f // BNS % WMS * 16 + ul % 16
+                    nn = f % BNS * 16 + ul // 16 * 4
+                    ok = (u < u_hi) & (mm < Mr) & (nn < nrows)
+                    fsum = None
+                    for j in range_constexpr(S):
+                        off = (u < u_hi).select((((j * NB + band) * FR + f) * 256 + ul * 4) * 4, fx.Int32(0x7FFFFFF0))
+                        fv = rocdl_d.RawPtrBufferLoadOp(T.vec(4, T.f32), ws_rsrc, fx.arith.unwrap(off),
+                                                        fx.arith.unwrap(fx.Int32(0)), aux=ir.IntegerAttr.get(T.i32, aux)).result
+                        fsum = fv if fsum is None else std_arith.AddFOp(fsum, fv).result
+                    _bstore(Vector(fsum).to(fx.BFloat16), c_rsrc, ok.select(mm * n + row0 + nn, fx.Int32(0x3FFFFFF0 // 4)),
+                            c_aux)
+
+            if const_expr(LOCAL):
+                n_here = fx.Int32(0)
                 for j in range_constexpr(S):
-                    off = (u < u_hi).select((((j * NB + band) * FR + f) * 256 + ul * 4) * 4, fx.Int32(0x7FFFFFF0))
-                    fv = rocdl_d.RawPtrBufferLoadOp(T.vec(4, T.f32), ws_rsrc, fx.arith.unwrap(off), fx.arith.unwrap(fx.Int32(0)),
-                                                    aux=ir.IntegerAttr.get(T.i32, AUX_SYS)).result
-                    fsum = fv if fsum is None else std_arith.AddFOp(fsum, fv).result
-                _bstore(Vector(fsum).to(fx.BFloat16), c_rsrc, ok.select(mm * n + row0 + nn, fx.Int32(0x3FFFFFF0 // 4)), c_aux)
+                    xv = rocdl_d.RawPtrBufferLoadOp(T.i32, xs_rsrc, fx.arith.unwrap(fx.Int32((band * S + j) * 8)),
+                                                    fx.arith.unwrap(fx.Int32(0)), aux=ir.IntegerAttr.get(T.i32, AUX_SYS)).result
+                    n_here = n_here + (fx.Int32(xv) == my_xcc).select(fx.Int32(1), fx.Int32(0))
+                n_u = fx.Int32(rocdl.readfirstlane(T.i32, _as_i32(n_here)))
+                if n_u == S:  # every writer on this XCC: its write-through left the lines in this L2
+                    reduce_lanes(1)
+                else:
+                    reduce_lanes(AUX_SYS)
+            else:
+                reduce_lanes(AUX_SYS)
         elif const_expr(S > 1 and red == 1 and not dbg & 1):
             # red 1: every K chunk waits for the band's S partials (spin on the monotonic semaphore, as the FT
             # split-K protocol does) and sums its 1/S of the rows: the S-1 tile reads spread over S CUs
