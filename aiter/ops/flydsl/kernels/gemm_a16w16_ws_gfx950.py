@@ -123,7 +123,9 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
     A_RING = (D + 1) * m_waves * WMS * 16 * BK if a_lds else 0  # a_lds: each wave's rows, D + 1 blocks
     LDS_ELEMS = STAGES * B_STAGE + A_RING  # the last-arrival flag reuses the B ring after the loop
     assert LDS_ELEMS * 2 <= 160 * 1024, "B ring does not fit LDS"
+    FR = m_waves * WMS * BNS  # 16x16 fragments a workgroup
     LOCAL = bool(local) and S > 1 and NB % 8 == 0 and plt == 1 and red == 1
+    LOCAL2 = LOCAL and local == 2  # also keep the partials in L2 (write-back) when the band is co-located
     XCD_MAP = bool(xmap) and not LOCAL and (NB * S) % 8 == 0 and 8 % S == 0
     K_BLOCKS16 = BK * 2 // 16
     A_ROWS_PER_DMA = WARP // (BK // VEC)  # a_lds: rows one wave's 1 KB DMA covers
@@ -174,6 +176,19 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
         row0 = blk0 * 16
         nrows = (blk1 * 16 < n).select(blk1 * 16, fx.Int32(n)) - row0  # columns of C this band owns
         k_begin = ks * (KL * BK)
+        if const_expr(LOCAL):
+            my_xcc = fx.Int32(llvm.InlineAsmOp(T.i32, [], "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID)", "=s",
+                                               has_side_effects=True).result)
+        if const_expr(LOCAL2):
+            # start ticket (SEM[256 + band], + S a launch): this launch's epoch, published with the XCC id so
+            # every chunk can tell, before it writes its partial, whether the whole band shares its L2
+            epoch = fx.Int64(0)
+            if tid == 0:
+                tk0 = fx.atomic_add(_global_sync_ptr(SEM, band + 256, fx.Int64), fx.Int64(1), syncscope="agent")
+                epoch = tk0 // S + 1
+                fx.generic_store(_global_sync_ptr(WS + S * NB * FR * 256, band * S + ks, fx.Int64),
+                                 fx.Int64(my_xcc) * (1 << 32) + epoch, memory_order=fx.AtomicOrdering.Monotonic,
+                                 syncscope="agent")
         if const_expr(kst):
             rot = ((pid // (8 * S) if LOCAL else pid // 8 if XCD_MAP else pid // S) * kst) % KL
 
@@ -367,8 +382,6 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
             ok = (mm < Mr) & (nn < nrows)
             return ok.select(elem_base + mm * row_stride + row0 + nn, fx.Int32(0x3FFFFFF0 // 4))
 
-        FR = m_waves * WMS * BNS  # 16x16 fragments a workgroup
-
         def frag_off(j, i, jj):  # plt 1: element offset of this lane's 4 floats of fragment (wave, i, jj), chunk j
             f = (fx.Int32(wid_u) * WMS + i) * BNS + jj
             return ((band + j * NB) * FR + f) * 256 + lane * 4
@@ -398,16 +411,38 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                 ws_rsrc = _rsrc(WS, Mr * (S * n * 4))
             else:
                 ws_rsrc = _rsrc(WS, S * NB * FR * 1024)
-            for i in range_constexpr(WMS):
-                for jj in range_constexpr(BNS):
-                    if const_expr(plt == 0):
-                        _bstore(c[i * BNS + jj], ws_rsrc, out_off(i, jj, n, ks * Mr * n), AUX_SYS)
-                    else:
-                        _bstore(c[i * BNS + jj], ws_rsrc, frag_off(ks, i, jj), AUX_SYS)
+            def store_partials(aux):
+                for i in range_constexpr(WMS):
+                    for jj in range_constexpr(BNS):
+                        if const_expr(plt == 0):
+                            _bstore(c[i * BNS + jj], ws_rsrc, out_off(i, jj, n, ks * Mr * n), aux)
+                        else:
+                            _bstore(c[i * BNS + jj], ws_rsrc, frag_off(ks, i, jj), aux)
+
             if const_expr(LOCAL):
-                my_xcc = fx.Int32(llvm.InlineAsmOp(T.i32, [], "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID)", "=s",
-                                                   has_side_effects=True).result)
                 xs_rsrc = _rsrc(WS + S * NB * FR * 256, S * NB * 8)  # after the partials (the launcher's padding)
+            if const_expr(LOCAL2):
+                # wait (tid 0) until the band's S chunks have published this epoch; co-located = all on my XCC
+                ncolo = fx.Int32(0)
+                if tid == 0:
+                    for j in range_constexpr(S):
+                        xv = fx.Int64(-1)
+                        while xv % (1 << 32) != epoch:  # an atomic load: re-read every turn
+                            xv = fx.generic_load(_global_sync_ptr(WS + S * NB * FR * 256, band * S + j, fx.Int64),
+                                                 memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
+                        ncolo = ncolo + (fx.Int32(xv // (1 << 32)) == my_xcc).select(fx.Int32(1), fx.Int32(0))
+                    fx.ptr_store(fx.Vector.from_elements([(ncolo == S).select(fx.Float32(1.0), fx.Float32(0.0)).to(fx.BFloat16)] * 2,
+                                                         fx.BFloat16), lds)
+                rocdl.s_waitcnt(lgkmcnt=0)
+                rocdl.s_barrier()
+                colo = Vector(fx.ptr_load(lds, result_type=fx.Vector.make_type(2, fx.BFloat16)))[0] > fx.BFloat16(0.5)
+                if colo:
+                    store_partials(0)  # write-back into the XCC's L2: only this XCC reads them
+                else:
+                    store_partials(AUX_SYS)
+            else:
+                store_partials(AUX_SYS)
+            if const_expr(LOCAL and not LOCAL2):
                 if tid == 0:
                     _bstore(fx.Vector.from_elements([my_xcc, my_xcc], fx.Int32), xs_rsrc, (band * S + ks) * 2, AUX_SYS)
             rocdl.s_waitcnt(vmcnt=0)
@@ -442,7 +477,12 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                     _bstore(Vector(fsum).to(fx.BFloat16), c_rsrc, ok.select(mm * n + row0 + nn, fx.Int32(0x3FFFFFF0 // 4)),
                             c_aux)
 
-            if const_expr(LOCAL):
+            if const_expr(LOCAL2):
+                if colo:
+                    reduce_lanes(1)
+                else:
+                    reduce_lanes(AUX_SYS)
+            elif const_expr(LOCAL):
                 n_here = fx.Int32(0)
                 for j in range_constexpr(S):
                     xv = rocdl_d.RawPtrBufferLoadOp(T.i32, xs_rsrc, fx.arith.unwrap(fx.Int32((band * S + j) * 8)),

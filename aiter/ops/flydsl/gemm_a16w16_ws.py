@@ -22,7 +22,7 @@ def _ws_buffers(stream, device, n, split_k):
     with persistent_alloc(torch.device(device)):
         # rows x (n + padding of the last bands): both partial layouts (row, fragment) fit
         ws = torch.empty((split_k * WS_MAX_M * (n + 4096) + 8192,), dtype=torch.float32, device=device)
-        sem = torch.zeros((256,), dtype=torch.int64, device=device)
+        sem = torch.zeros((512,), dtype=torch.int64, device=device)  # end tickets [0, 256), start tickets [256, 512)
     return ws, sem
 
 

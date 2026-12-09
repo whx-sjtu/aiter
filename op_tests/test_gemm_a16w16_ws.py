@@ -72,7 +72,7 @@ def _gpu_ok():
 @pytest.mark.skipif(not _gpu_ok(), reason="gfx950 with 256 CUs")
 @pytest.mark.parametrize("m,m_waves", [(144, 3), (240, 4)])
 @pytest.mark.parametrize("bk,stages,a_dist", [(64, 3, 1), (64, 4, 2), (128, 3, 1)])
-@pytest.mark.parametrize("kst,local", [(0, 0), (3, 0), (3, 1)])
+@pytest.mark.parametrize("kst,local", [(0, 0), (3, 0), (3, 1), (0, 2)])
 def test_ws_a_lds_matches_fp32(m, m_waves, bk, stages, a_dist, kst, local):
     from aiter.ops.flydsl.gemm_a16w16_ws import gemm_a16w16_ws
 
