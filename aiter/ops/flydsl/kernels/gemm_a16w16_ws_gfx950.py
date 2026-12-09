@@ -99,7 +99,7 @@ def chain_schedule(kl, dist, loads):
 
 
 @functools.lru_cache(maxsize=256)
-def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0, sync=0, wspec=0, own=0):
+def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0, sync=0, wspec=0, own=0, pwb=0):
     """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument.
     sync 1: the band's ticket is taken at the start (its latency hides under the main loop) and each chunk
     publishes (launch, XCC) after its partial; one spin on those S slots both waits for the band and tells
@@ -108,7 +108,10 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
     vmcnt no longer waits behind B's HBM loads (loads return in order a wave) and both streams run their own
     distance (A a_dist blocks, B stages - 1).
     own 1: chunk ks sums each compute wave's fragments g with g % S == ks and keeps them in its registers: it
-    stores and reads (S - 1) / S of the partials; the same sum in the same order, bit for bit."""
+    stores and reads (S - 1) / S of the partials; the same sum in the same order, bit for bit.
+    pwb 1 (probe, not for tuned rows): the partials are stored write-back (sc0), so they are visible only to chunks
+    on the writer's XCC: correct while a band's chunks share one (local=1), wrong otherwise. Measures what writing
+    the partials through to memory costs."""
     assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None, bk)
     BK = bk  # noqa: N806 (the build's K block)
@@ -389,7 +392,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
                         off = frag_off(ks, i, jj)
                         if const_expr(own):  # this chunk sums fragment g itself: an out-of-range store is dropped
                             off = (ks == (i * BNS + jj) % S).select(fx.Int32(0x3FFFFFF0 // 4), off)
-                        _bstore(c[i * BNS + jj], ws_rsrc, off, AUX_SYS)
+                        _bstore(c[i * BNS + jj], ws_rsrc, off, 1 if pwb else AUX_SYS)
 
             if const_expr(wspec):
                 if fx.Int32(wid_u) < NC:  # the loader wave has no tile
