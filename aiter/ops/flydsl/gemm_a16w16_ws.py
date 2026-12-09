@@ -20,7 +20,8 @@ def _ws_buffers(stream, device, n, split_k):
     # fp32 partials for up to 256 rows, and one semaphore per band. A semaphore only advances by split_k a
     # launch (ticket % split_k picks the last arrival), so it is never reset; the key keeps split_k fixed.
     with persistent_alloc(torch.device(device)):
-        ws = torch.empty((split_k * WS_MAX_M * n,), dtype=torch.float32, device=device)
+        # rows x (n + padding of the last bands): both partial layouts (row, fragment) fit
+        ws = torch.empty((split_k * WS_MAX_M * (n + 4096),), dtype=torch.float32, device=device)
         sem = torch.zeros((256,), dtype=torch.int64, device=device)
     return ws, sem
 
@@ -44,7 +45,8 @@ def ws_name_supported(params):
     )
 
 
-def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=3, bands=0, c_aux=0, xmap=1, dbg=0, red=0):
+def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=3, bands=0, c_aux=0, xmap=1, dbg=0, red=0,
+                   a_aux=1, b_aux=3, plt=0):
     """out[M, N] = a[M, K] @ b[N, K]^T, BF16 in and out, fp32 accumulation, one rounding."""
     if get_gfx() != "gfx950" or torch.cuda.get_device_properties(a.device).multi_processor_count != 256:
         raise ValueError("ws GEMM requires gfx950 with 256 CUs")
@@ -61,7 +63,7 @@ def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=3, bands=0, c
     stream = torch.cuda.current_stream(a.device)
     ws, sem = _ws_buffers(stream, a.device, n, split_k) if split_k > 1 else (out, out)
     # one build per 16-row bucket (the tuned lookup's granularity), M is a launch argument
-    exe = build_ws(-(-m // 16) * 16, n, k, split_k, m_waves, stages, bands, c_aux, xmap, dbg, red)  # dbg: probes
+    exe = build_ws(-(-m // 16) * 16, n, k, split_k, m_waves, stages, bands, c_aux, xmap, dbg, red, a_aux, b_aux, plt)
     _run_compiled(exe, ptr_arg(out, fx.BFloat16), ptr_arg(a, fx.BFloat16), ptr_arg(b, fx.BFloat16),
                   ptr_arg(ws, fx.Float32), ptr_arg(sem, fx.Int64), m, fx.Stream(stream))
     return out

@@ -39,6 +39,11 @@ VEC = 8  # bf16 a 16-byte vector
 # buffer cache policy bits (gfx940+): sc0 = 1, nt = 2, sc1 = 16
 AUX_A = 1  # sc0: A is read once by its wave
 AUX_B = 3  # sc0 nt: B is streamed once
+
+
+def _cpol(bits):
+    """Cache-policy modifiers of an inline-asm buffer op (gfx940+ bits: sc0 1, nt 2, sc1 16)."""
+    return "".join(f" {name}" for bit, name in ((1, "sc0"), (16, "sc1"), (2, "nt")) if bits & bit)
 AUX_SYS = 17  # sc0 sc1: partials cross XCDs (the split-K protocol's stores)
 
 
@@ -90,7 +95,8 @@ def ws_geometry(m, n, k, split_k, m_waves, bands=None):
 
 
 @functools.lru_cache(maxsize=256)
-def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0, red=0):
+def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0, red=0, a_aux=AUX_A, b_aux=AUX_B,
+             plt=0):
     """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument."""
     assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None)
@@ -181,7 +187,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                 r = []
                 for j in range_constexpr(BK // 32):
                     v = llvm.InlineAsmOp(T.vec(4, T.i32), [fx.arith.unwrap(a_voff[i * (BK // 32) + j]), a_rsrc, soff],
-                                         "buffer_load_dwordx4 $0, $1, $2, $3 offen sc0", "=v,v,s,s",
+                                         "buffer_load_dwordx4 $0, $1, $2, $3 offen" + _cpol(a_aux), "=v,v,s,s",
                                          has_side_effects=True).result
                     r.append(llvm.BitcastOp(T.vec(VEC, T.bf16), v).result)
                 out.append(r)
@@ -204,7 +210,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
             soff = fx.arith.unwrap(fx.Int32(kblk * (BK * 2)))
             for ii in range_constexpr(B_LOADS):
                 llvm.InlineAsmOp(None, [ptr, fx.arith.unwrap(b_voff[ii]), b_rsrc, soff],
-                                 "s_mov_b32 m0, $0\n\tbuffer_load_dwordx4 $1, $2, $3 offen sc0 nt lds",
+                                 "s_mov_b32 m0, $0\n\tbuffer_load_dwordx4 $1, $2, $3 offen" + _cpol(b_aux) + " lds",
                                  "s,v,s,s", has_side_effects=True)
                 if const_expr(ii + 1 < B_LOADS):
                     ptr = _gep(ptr, THREADS * DMA_BYTES)
@@ -295,6 +301,12 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
             ok = (mm < Mr) & (nn < nrows)
             return ok.select(elem_base + mm * row_stride + row0 + nn, fx.Int32(0x3FFFFFF0 // 4))
 
+        FR = m_waves * WMS * BNS  # 16x16 fragments a workgroup
+
+        def frag_off(j, i, jj):  # plt 1: element offset of this lane's 4 floats of fragment (wave, i, jj), chunk j
+            f = (fx.Int32(wid_u) * WMS + i) * BNS + jj
+            return ((band + j * NB) * FR + f) * 256 + lane * 4
+
         def store_c(vals):
             for i in range_constexpr(WMS):
                 for jj in range_constexpr(BNS):
@@ -309,14 +321,45 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
         elif const_expr(S == 1):
             store_c(c)
         else:
-            ws_rsrc = _rsrc(WS, Mr * (S * n * 4))
+            if const_expr(plt == 0):
+                ws_rsrc = _rsrc(WS, Mr * (S * n * 4))
+            else:
+                ws_rsrc = _rsrc(WS, S * NB * FR * 1024)
             for i in range_constexpr(WMS):
                 for jj in range_constexpr(BNS):
-                    _bstore(c[i * BNS + jj], ws_rsrc, out_off(i, jj, n, ks * Mr * n), AUX_SYS)
+                    if const_expr(plt == 0):
+                        _bstore(c[i * BNS + jj], ws_rsrc, out_off(i, jj, n, ks * Mr * n), AUX_SYS)
+                    else:
+                        _bstore(c[i * BNS + jj], ws_rsrc, frag_off(ks, i, jj), AUX_SYS)
             rocdl.s_waitcnt(vmcnt=0)
             rocdl.s_barrier()
             flag = lds + (STAGES * B_STAGE)
-        if const_expr(S > 1 and red == 1 and dbg != 1):
+        if const_expr(S > 1 and red == 1 and dbg != 1 and plt == 1):
+            if tid == 0:  # as red 1 below; then 1/S of the band's fragment lanes
+                tk = fx.atomic_add(_global_sync_ptr(SEM, band, fx.Int64), fx.Int64(1), syncscope="agent")
+                target = tk - tk % S + S
+                cur = tk + 1
+                while cur < target:
+                    cur = fx.generic_load(_global_sync_ptr(SEM, band, fx.Int64),
+                                          memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
+            rocdl.sched_barrier(0)
+            rocdl.s_barrier()
+            US = (FR * WARP + S - 1) // S
+            u_hi = (ks * US + US < FR * WARP).select(ks * US + US, fx.Int32(FR * WARP))
+            for q in range_constexpr((US + THREADS - 1) // THREADS):
+                u = ks * US + q * THREADS + fx.Int32(tid)
+                f, ul = u // WARP, u % WARP
+                mm = f // (WMS * BNS) * (WMS * 16) + f // BNS % WMS * 16 + ul % 16
+                nn = f % BNS * 16 + ul // 16 * 4
+                ok = (u < u_hi) & (mm < Mr) & (nn < nrows)
+                fsum = None
+                for j in range_constexpr(S):
+                    off = (u < u_hi).select((((j * NB + band) * FR + f) * 256 + ul * 4) * 4, fx.Int32(0x7FFFFFF0))
+                    fv = rocdl_d.RawPtrBufferLoadOp(T.vec(4, T.f32), ws_rsrc, fx.arith.unwrap(off), fx.arith.unwrap(fx.Int32(0)),
+                                                    aux=ir.IntegerAttr.get(T.i32, AUX_SYS)).result
+                    fsum = fv if fsum is None else std_arith.AddFOp(fsum, fv).result
+                _bstore(Vector(fsum).to(fx.BFloat16), c_rsrc, ok.select(mm * n + row0 + nn, fx.Int32(0x3FFFFFF0 // 4)), c_aux)
+        elif const_expr(S > 1 and red == 1 and dbg != 1):
             # red 1: every K chunk waits for the band's S partials (spin on the monotonic semaphore, as the FT
             # split-K protocol does) and sums its 1/S of the rows: the S-1 tile reads spread over S CUs
             if tid == 0:
@@ -357,9 +400,10 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                     for jj in range_constexpr(BNS):
                         acc = None
                         for j in range_constexpr(S):
+                            lo = out_off(i, jj, n, Mr * (j * n)) if plt == 0 else frag_off(j, i, jj)
                             v = rocdl_d.RawPtrBufferLoadOp(
                                 T.vec(4, T.f32), ws_rsrc,
-                                fx.arith.unwrap(out_off(i, jj, n, Mr * (j * n)) * 4),
+                                fx.arith.unwrap(lo * 4),
                                 fx.arith.unwrap(fx.Int32(0)), aux=ir.IntegerAttr.get(T.i32, AUX_SYS)).result
                             v = (ks == j).select(c[i * BNS + jj], v)  # own partial from registers
                             acc = v if acc is None else std_arith.AddFOp(acc, v).result
