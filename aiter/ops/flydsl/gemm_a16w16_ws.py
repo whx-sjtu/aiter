@@ -17,10 +17,10 @@ WS_MAX_M = 256
 
 @capture_scoped_cache
 def _ws_buffers(stream, device, n, split_k):
-    # fp32 partials for up to 256 rows, and one semaphore per band. A semaphore only advances by split_k a
-    # launch (ticket % split_k picks the last arrival), so it is never reset; the key keeps split_k fixed.
+    # fp32 partials for up to 256 rows (fragment layout, the last bands' padding included), then the bands'
+    # (XCC id, launch) slots; one semaphore per band. A semaphore advances by split_k a launch (one ticket a
+    # chunk), so ticket // split_k is the launch index and it is never reset; the key keeps split_k fixed.
     with persistent_alloc(torch.device(device)):
-        # rows x (n + padding of the last bands): both partial layouts (row, fragment) fit
         ws = torch.empty((split_k * WS_MAX_M * (n + 4096) + 8192,), dtype=torch.float32, device=device)
         sem = torch.zeros((256,), dtype=torch.int64, device=device)
     return ws, sem
