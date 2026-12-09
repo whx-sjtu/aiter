@@ -214,7 +214,7 @@ def _validate_k_stagger(k_stagger, gfx, policy):
     if not isinstance(k_stagger, int) or isinstance(k_stagger, bool) or k_stagger < 0:
         raise ValueError("k_stagger must be a non-negative integer")
     if k_stagger and (gfx != "gfx950" or policy == SKINNY_POLICY):
-        raise ValueError("k_stagger supports gfx950 ft/ht/hti/bs/ws policies only")
+        raise ValueError("k_stagger supports gfx950 ft/ht/hti/bs policies only")
 
 
 def _validate_b_non_temporal(value, gfx, policy):

@@ -42,10 +42,10 @@ def test_bands_cover_n_once(n, k, s):
 
 
 @pytest.mark.skipif(not os.path.exists("/opt/rocm/llvm/bin/llvm-objdump"), reason="needs llvm-objdump")
-@pytest.mark.parametrize("m,n,k,s,wm", [(240, 6016, 7168, 4, 4), (144, 7168, 3584, 2, 3), (128, 7168, 768, 1, 4)])
-def test_main_loop_registers_waited(m, n, k, s, wm, monkeypatch):
-    """The main loop's A loads are inline asm: no instruction may touch their registers before a vmcnt wait
-    covers them (the compiler does not see them land; a 512-VGPR build does copy them early)."""
+@pytest.mark.parametrize("m,n,k,s,wm,local", [(144, 6016, 7168, 4, 3, 1), (176, 6284, 7168, 4, 4, 1),
+                                               (128, 3808, 7168, 4, 4, 0), (128, 7168, 3584, 4, 4, 1)])
+def test_main_loop_registers_waited(m, n, k, s, wm, local, monkeypatch):
+    """The loads are inline asm: no instruction may touch a register before a vmcnt wait covers its load."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
 
@@ -55,7 +55,7 @@ def test_main_loop_registers_waited(m, n, k, s, wm, monkeypatch):
 
     monkeypatch.setenv("COMPILE_ONLY", "1")
     monkeypatch.setenv("ARCH", "gfx950")
-    exe = build_ws(m, n, k, s, wm, 3)
+    exe = build_ws(m, n, k, s, wm, 4, 0, 64, 2, local)
     p = [flyc.from_c_void_p(t, 0) for t in (fx.BFloat16, fx.BFloat16, fx.BFloat16, fx.Float32, fx.Int64)]
     _run_compiled(exe, *p, m, 0)
     assert check_text(disassemble(exe)) == []
@@ -70,39 +70,20 @@ def _gpu_ok():
 
 
 @pytest.mark.skipif(not _gpu_ok(), reason="gfx950 with 256 CUs")
-@pytest.mark.parametrize("m,m_waves", [(144, 3), (240, 4)])
-@pytest.mark.parametrize("bk,stages,a_dist", [(64, 3, 1), (64, 4, 2), (128, 3, 1)])
-@pytest.mark.parametrize("kst,local", [(0, 0), (3, 0), (3, 1), (0, 2)])
-def test_ws_a_lds_matches_fp32(m, m_waves, bk, stages, a_dist, kst, local):
+@pytest.mark.parametrize("m,m_waves", [(144, 3), (240, 4), (37, 1), (176, 4)])
+@pytest.mark.parametrize("n,k,s", [(6016, 7168, 4), (7168, 3584, 2), (7168, 768, 1), (6284, 7168, 4), (3808, 7168, 4)])
+@pytest.mark.parametrize("local", [0, 1])
+def test_ws_matches_fp32(m, m_waves, n, k, s, local):
     from aiter.ops.flydsl.gemm_a16w16_ws import gemm_a16w16_ws
 
-    n, k = 6016, 7168
     torch.manual_seed(0)
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     w = (torch.randn(n, k, device="cuda") / k**0.5).to(torch.bfloat16)
     ref = x.float() @ w.float().t()
     try:
-        o = gemm_a16w16_ws(x, w, split_k=4, m_waves=m_waves, stages=stages, a_lds=1, bk=bk, a_dist=a_dist, plt=1, red=1,
-                           kst=kst, local=local)
-    except AssertionError:
-        pytest.skip("ring does not fit LDS")
-    torch.cuda.synchronize()
-    one = (ref.bfloat16().float() - ref).norm() / ref.norm()
-    assert (o.float() - ref).norm() / ref.norm() <= 1.05 * one
-
-
-@pytest.mark.skipif(not _gpu_ok(), reason="gfx950 with 256 CUs")
-@pytest.mark.parametrize("m,m_waves", [(144, 3), (240, 4), (37, 1)])
-@pytest.mark.parametrize("n,k,s", [(6016, 7168, 4), (7168, 3584, 2), (7168, 768, 1), (6284, 7168, 4)])
-@pytest.mark.parametrize("red,plt", [(0, 0), (1, 0), (0, 1), (1, 1)])
-def test_ws_matches_fp32(m, m_waves, n, k, s, red, plt):
-    from aiter.ops.flydsl.gemm_a16w16_ws import gemm_a16w16_ws
-
-    torch.manual_seed(0)
-    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    w = (torch.randn(n, k, device="cuda") / k**0.5).to(torch.bfloat16)
-    ref = x.float() @ w.float().t()
-    outs = [gemm_a16w16_ws(x, w, split_k=s, m_waves=m_waves, red=red, plt=plt) for _ in range(3)]
+        outs = [gemm_a16w16_ws(x, w, split_k=s, m_waves=m_waves, local=local) for _ in range(3)]
+    except (AssertionError, ValueError) as e:  # geometry or LDS ring not supported for this case
+        pytest.skip(str(e))
     torch.cuda.synchronize()
     one = (ref.bfloat16().float() - ref).norm() / ref.norm()
     err = (outs[0].float() - ref).norm() / ref.norm()
@@ -111,13 +92,13 @@ def test_ws_matches_fp32(m, m_waves, n, k, s, red, plt):
 
 
 def test_ws_name_fields():
-    """A ws tuned name's fields map onto the measured configuration family (a_lds, plt 1, red 1)."""
+    """A ws tuned name's fields map onto the kernel's arguments."""
     from aiter.ops.flydsl.gemm_a16w16_ws import ws_name_kwargs, ws_name_supported
 
     p = {"dtype": "bf16", "out_dtype": "bf16", "target_gfx": "gfx950", "has_bias": False, "block_m": 256, "block_n": 0,
-         "block_k": 64, "stages": 4, "split_k": 4, "m_waves": 3, "n_waves": 2, "k_waves": 3, "group_m": 0,
+         "block_k": 64, "stages": 4, "split_k": 4, "m_waves": 3, "n_waves": 2, "k_waves": 2, "group_m": 0,
          "k_stagger": 0, "b_non_temporal": False}
     assert ws_name_supported(p)
-    assert ws_name_kwargs(p) == {"split_k": 4, "m_waves": 3, "stages": 4, "bands": 0, "bk": 64, "a_dist": 2,
-                                 "local": 2, "kst": 0, "a_lds": 1, "plt": 1, "red": 1}
+    assert ws_name_kwargs(p) == {"split_k": 4, "m_waves": 3, "stages": 4, "bands": 0, "bk": 64, "a_dist": 2, "local": 1}
     assert not ws_name_supported(dict(p, block_k=96)) and not ws_name_supported(dict(p, has_bias=True))
+    assert not ws_name_supported(dict(p, k_stagger=3))
