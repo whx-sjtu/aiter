@@ -136,6 +136,43 @@ def test_ws_fit_waves():
                     ws_geometry(m, 6016, 7168, 4, f + 1, bk=64)
 
 
+def _optin_rows():
+    import csv
+
+    import aiter
+
+    path = os.path.join(os.path.dirname(aiter.__file__), "configs", "model_configs", "optin",
+                        "kimik3_decgemm_bf16_tuned_gemm.csv")
+    with open(path) as f:
+        return [(int(r["M"]), int(r["N"]), int(r["K"]), r["kernelName"]) for r in csv.DictReader(f)]
+
+
+@pytest.mark.skipif(not _gpu_ok(), reason="gfx950 with 256 CUs")
+@pytest.mark.parametrize("row", _optin_rows(), ids=lambda r: f"M{r[0]}-N{r[1]}-K{r[2]}")
+def test_optin_rows_through_dispatch(row):
+    """Every shipped opt-in row through the tuned dispatch (flydsl_hgemm policy ws, ws_fit_waves) at the Ms its lookup
+    gives it: its own M, M - 2 (a partial fragment: decode M = 6 B, e.g. 174) and, for a 128 row, the nextPow2 step
+    (M 66 / 78; sb-dg 12-09 failed there). One rounding and deterministic, as the bench rows were picked."""
+    from aiter.ops.flydsl.gemm_kernels import flydsl_hgemm, get_flydsl_hgemm_kernel_params
+
+    m_row, n, k, name = row
+    p = get_flydsl_hgemm_kernel_params(name)
+    assert p is not None and p["policy"] == "ws", name
+    kw = {f: p[f] for f in ("block_m", "block_n", "block_k", "stages", "split_k", "m_waves", "n_waves", "k_waves",
+                            "group_m", "k_stagger", "b_non_temporal", "policy")}
+    torch.manual_seed(2)
+    w = (torch.randn(n, k, device="cuda") / k**0.5).to(torch.bfloat16)
+    for m in [m_row, m_row - 2] + ([66, 78] if m_row == 128 else []):
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        ref = x.float() @ w.float().t()
+        outs = [flydsl_hgemm(x, w, **kw) for _ in range(2)]
+        torch.cuda.synchronize()
+        one = (ref.bfloat16().float() - ref).norm() / ref.norm()
+        err = (outs[0].float() - ref).norm() / ref.norm()
+        assert err <= 1.05 * one, (m, err.item(), one.item())
+        assert torch.equal(outs[0], outs[1]), m
+
+
 def test_ws_name_fields():
     """A ws tuned name's fields map onto the kernel's arguments."""
     from aiter.ops.flydsl.gemm_a16w16_ws import ws_name_kwargs, ws_name_supported
