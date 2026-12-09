@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""BF16 weight-stream split-K decode GEMM (aiter/ops/flydsl/gemm_a16w16_ws.py): the static schedule and band
+map (CPU), and the result vs an fp32 reference on gfx950 (one rounding: split-K partials are summed in fp32)."""
+
+import pytest
+import torch
+
+from aiter.ops.flydsl.kernels.gemm_a16w16_ws_gfx950 import ws_geometry, ws_schedule
+
+
+@pytest.mark.parametrize("kl", [1, 2, 3, 6, 7, 14, 28])
+@pytest.mark.parametrize("stages", [2, 3, 4])
+def test_schedule_waits_are_exact(kl, stages):
+    stages = max(2, min(stages, kl + 1))
+    na, nb = 16, 6
+    first, blocks = ws_schedule(kl, stages, 1, na, nb)
+    log = [("B", x) for x in range(min(stages - 1, kl)) for _ in range(nb)] + [("A", 0)] * na
+    need = {("A", 0), ("B", 0)}
+    assert need <= set(log[: len(log) - first])
+    for it, (a, b, w) in enumerate(blocks):
+        log += [("A", a)] * (na if a is not None else 0) + [("B", b)] * (nb if b is not None else 0)
+        if it + 1 < kl:
+            need = {("A", it + 1), ("B", it + 1)}
+            assert need <= set(log[: len(log) - w])  # landed after the wait
+            assert w == 0 or log[len(log) - w - 1] in need  # and the wait is no stricter than that
+
+
+@pytest.mark.parametrize("n,k,s", [(6016, 7168, 4), (6284, 7168, 4), (7168, 3584, 4), (7168, 768, 3), (18432, 1536, 1)])
+def test_bands_cover_n_once(n, k, s):
+    g = ws_geometry(240, n, k, s, 4)
+    nb, nblk = g["bands"], g["nblk"]
+    cols = [0] * n
+    for b in range(nb):
+        b0, b1 = b * nblk // nb, (b + 1) * nblk // nb
+        assert b1 - b0 <= g["bn_steps"]
+        for c in range(b0 * 16, min(b1 * 16, n)):
+            cols[c] += 1
+    assert set(cols) == {1}
+
+
+def _gpu_ok():
+    if not torch.cuda.is_available():
+        return False
+    from aiter.jit.utils.chip_info import get_gfx
+
+    return get_gfx() == "gfx950" and torch.cuda.get_device_properties(0).multi_processor_count == 256
+
+
+@pytest.mark.skipif(not _gpu_ok(), reason="gfx950 with 256 CUs")
+@pytest.mark.parametrize("m,m_waves", [(144, 3), (240, 4), (37, 1)])
+@pytest.mark.parametrize("n,k,s", [(6016, 7168, 4), (7168, 3584, 2), (7168, 768, 1), (6284, 7168, 4)])
+def test_ws_matches_fp32(m, m_waves, n, k, s):
+    from aiter.ops.flydsl.gemm_a16w16_ws import gemm_a16w16_ws
+
+    torch.manual_seed(0)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w = (torch.randn(n, k, device="cuda") / k**0.5).to(torch.bfloat16)
+    ref = x.float() @ w.float().t()
+    outs = [gemm_a16w16_ws(x, w, split_k=s, m_waves=m_waves) for _ in range(3)]
+    torch.cuda.synchronize()
+    one = (ref.bfloat16().float() - ref).norm() / ref.norm()
+    err = (outs[0].float() - ref).norm() / ref.norm()
+    assert err <= 1.05 * one, (err.item(), one.item())  # fp32 partials, one rounding
+    assert all(torch.equal(o, outs[0]) for o in outs)  # fixed-order reduction: deterministic

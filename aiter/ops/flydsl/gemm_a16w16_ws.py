@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Launch contract of the BF16 weight-stream split-K decode GEMM (kernels/gemm_a16w16_ws_gfx950.py)."""
+
+import flydsl.expr as fx
+import torch
+
+from aiter.jit.utils.chip_info import get_gfx
+from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
+
+from .kernels.gemm_a16w16_ws_gfx950 import build_ws, ws_geometry
+from .kernels.tensor_shim import _run_compiled, ptr_arg
+
+WS_MAX_M = 256
+
+
+@capture_scoped_cache
+def _ws_buffers(stream, device, n, split_k):
+    # fp32 partials for up to 256 rows, and one semaphore per band. A semaphore only advances by split_k a
+    # launch (ticket % split_k picks the last arrival), so it is never reset; the key keeps split_k fixed.
+    with persistent_alloc(torch.device(device)):
+        ws = torch.empty((split_k * WS_MAX_M * n,), dtype=torch.float32, device=device)
+        sem = torch.zeros((256,), dtype=torch.int64, device=device)
+    return ws, sem
+
+
+def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=3, bands=0, c_aux=0):
+    """out[M, N] = a[M, K] @ b[N, K]^T, BF16 in and out, fp32 accumulation, one rounding."""
+    if get_gfx() != "gfx950" or torch.cuda.get_device_properties(a.device).multi_processor_count != 256:
+        raise ValueError("ws GEMM requires gfx950 with 256 CUs")
+    if (a.dtype != torch.bfloat16 or b.dtype != a.dtype or a.ndim != 2 or b.ndim != 2
+            or not a.is_contiguous() or not b.is_contiguous() or b.shape[1] != a.shape[1]):
+        raise ValueError("ws GEMM requires contiguous BF16 a[M, K] and b[N, K]")
+    m, k = a.shape
+    n = b.shape[0]
+    ws_geometry(m, n, k, split_k, m_waves, bands or None)  # raises on an unsupported shape
+    if out is None:
+        out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    if out.shape != (m, n) or out.dtype != a.dtype or not out.is_contiguous():
+        raise ValueError("ws GEMM out must be a contiguous BF16 [M, N]")
+    stream = torch.cuda.current_stream(a.device)
+    ws, sem = _ws_buffers(stream, a.device, n, split_k) if split_k > 1 else (out, out)
+    exe = build_ws(m, n, k, split_k, m_waves, stages, bands, c_aux)
+    _run_compiled(exe, ptr_arg(out, fx.BFloat16), ptr_arg(a, fx.BFloat16), ptr_arg(b, fx.BFloat16),
+                  ptr_arg(ws, fx.Float32), ptr_arg(sem, fx.Int64), fx.Stream(stream))
+    return out

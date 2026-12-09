@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""BF16 weight-stream split-K GEMM for decode widths (M <= 256) on gfx950.
+
+C[M, N] = A[M, K] @ B[N, K]^T. Every workgroup owns one N band (a run of
+16-column blocks, the bands split N as evenly as possible) and one of S equal
+K chunks, so each weight byte is read once and the grid is one wave of
+workgroups. All M rows stay in the workgroup: wave w owns rows
+[w * WMS * 16, (w + 1) * WMS * 16) and loads them straight into VGPRs (A is
+private to its wave, so it needs no LDS), one BK block ahead. B streams
+through an LDS ring with async LDS DMA (non-temporal), STAGES - 1 blocks ahead.
+
+S > 1: every K chunk writes its fp32 partial tile to a workspace, takes a
+ticket on its band's monotonic semaphore, and the last of the S arrivals sums
+the S partials in chunk order (deterministic) and rounds once to BF16: one
+rounding, the same as an unsplit GEMM.
+"""
+
+import functools
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import arith as std_arith
+from flydsl._mlir.dialects import llvm
+from flydsl._mlir.dialects import rocdl as rocdl_d
+from flydsl.expr import arith, const_expr, range_constexpr, rocdl
+from flydsl.expr.typing import T, Vector
+
+from .gemm_a16w16_band_gfx950 import _as_i32, _bstore, _gep, _lds_ptr3, _rsrc, _swizzle_xor16
+from .gemm_a16w16_gfx950_utils import _global_sync_ptr
+from .tensor_shim import AITER_FLYDSL_KERNARG_PRELOAD
+
+WARP = 64
+BK = 128  # K elements a pipeline block
+DMA_BYTES = 16
+VEC = 8  # bf16 a 16-byte vector
+# buffer cache policy bits (gfx940+): sc0 = 1, nt = 2, sc1 = 16
+AUX_A = 1  # sc0: A is read once by its wave
+AUX_B = 3  # sc0 nt: B is streamed once
+AUX_SYS = 17  # sc0 sc1: partials cross XCDs (the split-K protocol's stores)
+
+
+def ws_schedule(kl, stages, a_dist, a_loads, b_loads):
+    """Static issue schedule of the K loop: one (issue A block or None, issue B block or None, vmcnt) a
+    block, plus the vmcnt before block 0. Prologue: B(0..stages-2), A(0..a_dist-1). Block `it` issues
+    A(it + a_dist) and B(it + stages - 1) (when they exist), computes, then waits until A(it + 1) and
+    B(it + 1) landed: vmcnt counts loads in issue order, so the wait is the number issued after them."""
+    log = [("B", x, b_loads) for x in range(min(stages - 1, kl))] + [("A", x, a_loads) for x in range(min(a_dist, kl))]
+    pos = {}
+
+    def after(x):  # loads issued after A(x) and B(x)
+        i = max(pos[("A", x)], pos[("B", x)])
+        return sum(c for _, _, c in log[i + 1:])
+
+    def index():
+        for i, (t, x, _) in enumerate(log):
+            pos[(t, x)] = i
+
+    index()
+    first = after(0)
+    blocks = []
+    for it in range(kl):
+        a = it + a_dist if it + a_dist < kl else None
+        b = it + stages - 1 if it + stages - 1 < kl else None
+        log += ([("A", a, a_loads)] if a is not None else []) + ([("B", b, b_loads)] if b is not None else [])
+        index()
+        blocks.append((a, b, after(it + 1) if it + 1 < kl else 0))
+    return first, blocks
+
+
+def ws_geometry(m, n, k, split_k, m_waves, bands=None):
+    """Static geometry, or a ValueError naming the unsupported part."""
+    if not 0 < m <= 256 or n % 4 or k % BK:
+        raise ValueError("ws GEMM needs 0 < M <= 256, N % 4 == 0, K % 128 == 0")
+    kb = k // BK
+    if split_k < 1 or kb % split_k:
+        raise ValueError(f"split_k {split_k} must divide K / 128 = {kb}")
+    mblk = (m + 15) // 16
+    wms = (mblk + m_waves - 1) // m_waves
+    if m_waves < 1 or (m_waves - 1) * wms >= mblk:
+        raise ValueError(f"m_waves {m_waves} leaves a wave without rows at M {m}")
+    nblk = (n + 15) // 16
+    nb = bands or max(1, 256 // split_k)
+    nb = min(nb, nblk)
+    bn_steps = (nblk + nb - 1) // nb
+    return {"kb": kb, "kl": kb // split_k, "wms": wms, "nblk": nblk, "bands": nb, "bn_steps": bn_steps,
+            "grid": nb * split_k}
+
+
+@functools.lru_cache(maxsize=256)
+def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0):
+    g = ws_geometry(m, n, k, split_k, m_waves, bands or None)
+    S, KL, WMS, NBLK, NB, BNS = split_k, g["kl"], g["wms"], g["nblk"], g["bands"], g["bn_steps"]
+    STAGES = max(2, min(stages, KL + 1))
+    THREADS = m_waves * WARP
+    BN = BNS * 16
+    ROWS_PER_LOAD = THREADS // (BK // VEC)  # 16 threads cover a 128-element row
+    B_LOADS = (BN + ROWS_PER_LOAD - 1) // ROWS_PER_LOAD
+    B_ROWS = B_LOADS * ROWS_PER_LOAD  # staged rows (rows past the band read zero)
+    B_STAGE = B_ROWS * BK
+    LDS_ELEMS = STAGES * B_STAGE + 8  # + a flag word (the last-arrival broadcast)
+    assert LDS_ELEMS * 2 <= 160 * 1024, "B ring does not fit LDS"
+    XCD_MAP = (NB * S) % 8 == 0 and 8 % S == 0
+    K_BLOCKS16 = BK * 2 // 16
+    # A one block ahead. Two ahead would leave A loads in flight across the loop back edge, where the
+    # compiler copies loop-carried registers it believes loaded (run/decgemm/isa_check.py flags it, 12-09).
+    D = 1
+    A_LOADS = WMS * (BK // 32)
+    FIRST_WAIT, SCHED = ws_schedule(KL, STAGES, D, A_LOADS, B_LOADS)
+    # the scf.for body is the longest run of identical (issues A, issues B, wait) blocks; the rest unroll
+    kinds = [(a is not None, b is not None, w) for a, b, w in SCHED]
+    L0, L1 = 0, 0
+    i = 0
+    while i < KL:
+        j = i
+        while j + 1 < KL and kinds[j + 1] == kinds[i]:
+            j += 1
+        if j + 1 - i > L1 - L0:
+            L0, L1 = i, j + 1
+        i = j + 1
+    if L1 - L0 < 2:
+        L0 = L1 = KL  # all unrolled
+    LdsArr = fx.Array[fx.BFloat16, LDS_ELEMS, 16]
+
+    @flyc.kernel(known_block_size=[THREADS, 1, 1])
+    def gemm_ws(C: fx.Pointer, A: fx.Pointer, B: fx.Pointer, WS: fx.Pointer, SEM: fx.Pointer):
+        acc0 = arith.constant_vector(0.0, T.vec(4, T.f32))
+        bf16x8 = fx.Vector.make_type(VEC, fx.BFloat16)
+        a_rsrc = _rsrc(A, m * k * 2)
+        b_rsrc = _rsrc(B, n * k * 2)
+        c_rsrc = _rsrc(C, m * n * 2)
+        lds = fx.SharedAllocator().allocate(LdsArr).peek().ptr
+        lds_i64 = fx.Int64(fx.ptrtoint(lds))
+
+        tid = fx.thread_idx.x
+        wid = tid // WARP
+        lane = fx.Int32(tid % WARP)
+        pid = fx.Int32(fx.block_idx.x)
+        if const_expr(XCD_MAP):  # XCD x = pid % 8 keeps one K chunk: its share of A stays in its L2
+            xcd = pid % 8
+            ks = xcd % S
+            band = pid // 8 * (8 // S) + xcd // S
+        else:
+            ks = pid % S
+            band = pid // S
+        blk0 = band * NBLK // NB
+        blk1 = (band + 1) * NBLK // NB
+        row0 = blk0 * 16
+        nrows = (blk1 * 16 < n).select(blk1 * 16, fx.Int32(n)) - row0  # columns of C this band owns
+        k_begin = ks * (KL * BK)
+        wid_u = rocdl.readfirstlane(T.i32, _as_i32(wid))
+        m_base = fx.Int32(wid_u) * (WMS * 16)
+        frag_row = lane % 16
+        frag_k = lane // 16 * VEC
+
+        # The main loop's loads are inline asm with counted waits (band-stream's scheme): vmcnt counts the
+        # A loads and the B DMA in issue order, and the backend's own waits for compiler-visible A loads
+        # do not count async LDS DMAs, so they would drain the B ring every block (ISA, 12-09).
+        def vm_wait(n):
+            llvm.InlineAsmOp(None, [], f"s_waitcnt vmcnt({n})", "", has_side_effects=True)
+            rocdl.sched_barrier(0)
+
+        # ---------------------------------------------------------- A: global -> VGPR, own rows
+        a_voff = []  # per (m step, k32 step): byte offset of this lane's 16 bytes, K block 0 of the chunk
+        for i in range_constexpr(WMS):
+            row = m_base + i * 16 + frag_row
+            for j in range_constexpr(BK // 32):
+                off = (row * k + k_begin + j * 32 + frag_k) * 2
+                a_voff.append(_as_i32((row < m).select(off, fx.Int32(0x7FFFFFF0))))  # rows >= M read zero
+
+        def load_a(kblk):
+            """A fragments of BK block kblk: [m step][k32 step] -> bf16x8."""
+            soff = fx.arith.unwrap(fx.Int32(kblk * (BK * 2)))
+            out = []
+            for i in range_constexpr(WMS):
+                r = []
+                for j in range_constexpr(BK // 32):
+                    v = llvm.InlineAsmOp(T.vec(4, T.i32), [fx.arith.unwrap(a_voff[i * (BK // 32) + j]), a_rsrc, soff],
+                                         "buffer_load_dwordx4 $0, $1, $2, $3 offen sc0", "=v,v,s,s",
+                                         has_side_effects=True).result
+                    r.append(llvm.BitcastOp(T.vec(VEC, T.bf16), v).result)
+                out.append(r)
+            return out
+
+        # ---------------------------------------------------------- B: LDS DMA ring
+        warp_off = rocdl.readfirstlane(T.i64, arith.index_cast(
+            T.i64, fx.Index(wid) * arith.constant(WARP * DMA_BYTES, index=True)))
+        b_voff = []
+        for ii in range_constexpr(B_LOADS):
+            gt = THREADS * ii + tid
+            r = fx.Int32(gt // (BK // VEC))
+            col = _swizzle_xor16(r, fx.Int32(gt % (BK // VEC) * DMA_BYTES), fx.Int32(K_BLOCKS16))
+            off = (row0 + r) * (k * 2) + k_begin * 2 + col
+            b_voff.append(_as_i32((r < nrows).select(off, fx.Int32(0x7FFFFFF0))))  # rows past the band read zero
+
+        def dma_b(kblk, stage):
+            st_off = arith.index_cast(T.i64, fx.Index(stage) * (B_STAGE * 2))
+            ptr = _gep(_lds_ptr3(lds_i64, fx.Int64(st_off)), warp_off)
+            soff = fx.arith.unwrap(fx.Int32(kblk * (BK * 2)))
+            for ii in range_constexpr(B_LOADS):
+                llvm.InlineAsmOp(None, [ptr, fx.arith.unwrap(b_voff[ii]), b_rsrc, soff],
+                                 "s_mov_b32 m0, $0\n\tbuffer_load_dwordx4 $1, $2, $3 offen sc0 nt lds",
+                                 "s,v,s,s", has_side_effects=True)
+                if const_expr(ii + 1 < B_LOADS):
+                    ptr = _gep(ptr, THREADS * DMA_BYTES)
+
+        def load_b_frag(stage, n_step, kk):
+            row = n_step * 16 + frag_row
+            col = _swizzle_xor16(fx.Int32(row), fx.Int32((kk * 32 + frag_k) * 2), fx.Int32(K_BLOCKS16))
+            off = fx.Int64(stage) * B_STAGE + fx.Int64(row) * BK + fx.Int64(col // 2)
+            return fx.ptr_load(lds + off, result_type=bf16x8)
+
+        def mfma(a, b, c):
+            return rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [b, a, c, 0, 0, 0])
+
+        def compute(stage, a_cur, c, issue_a, issue_b):
+            """MFMAs of one BK block from LDS stage `stage` and A registers a_cur. The next block's A loads
+            go out first, then the B DMA: waiting for those A loads next block leaves this DMA in flight."""
+            s = fx.Index(stage)
+            rocdl.sched_barrier(0)
+            a_next = issue_a() if issue_a is not None else None
+            if const_expr(issue_b is not None):
+                issue_b()
+            rocdl.sched_barrier(0)
+            c = list(c)
+            bf = [load_b_frag(s, jj, 0) for jj in range_constexpr(BNS)]
+            for kk in range_constexpr(BK // 32):
+                nxt = None
+                if const_expr(kk + 1 < BK // 32):
+                    nxt = [load_b_frag(s, jj, kk + 1) for jj in range_constexpr(BNS)]
+                rocdl.sched_barrier(0)
+                for i in range_constexpr(WMS):
+                    for jj in range_constexpr(BNS):
+                        c[i * BNS + jj] = mfma(a_cur[i][kk], bf[jj], c[i * BNS + jj])
+                rocdl.sched_barrier(0)
+                bf = nxt
+            return c, a_next
+
+        def flat(a):
+            return [v for r in a for v in r]
+
+        def unflat(v):
+            return [list(v[i * (BK // 32):(i + 1) * (BK // 32)]) for i in range_constexpr(WMS)]
+
+        # ---------------------------------------------------------- pipeline (ws_schedule)
+        def block(it, stage, a_regs, c):
+            """One BK block: a_regs = [A(it), .., A(it + D - 1)]; returns (c, [A(it + 1), .., A(it + D)])."""
+            a, b, wait = SCHED[it] if isinstance(it, int) else SCHED[L0]
+            issue_a = (lambda: load_a(it + D)) if a is not None else None
+            issue_b = None
+            if b is not None:
+                wstage = (stage + STAGES - 1) % STAGES
+                issue_b = lambda: dma_b(it + STAGES - 1, wstage)  # noqa: E731
+            rocdl.s_barrier()  # block `it` is in LDS in every wave; the stage block it-1 used is free
+            c, a_new = compute(stage, a_regs[0], c, issue_a, issue_b)
+            vm_wait(wait)
+            return c, a_regs[1:] + ([a_new] if a_new is not None else [])
+
+        for s in range_constexpr(min(STAGES - 1, KL)):
+            dma_b(s, s)
+        a_regs = [load_a(x) for x in range_constexpr(min(D, KL))]
+        vm_wait(FIRST_WAIT)
+        c = [acc0] * (WMS * BNS)
+        for it in range_constexpr(L0):
+            c, a_regs = block(it, it % STAGES, a_regs, c)
+        if const_expr(L1 > L0):
+            NA = len(a_regs)
+            init = [arith.constant(L0 % STAGES, index=True)] + c + [v for a in a_regs for v in flat(a)]
+            for it, st in range(L0, L1, 1, init=init):
+                stage = fx.Index(st[0])
+                c = st[1:1 + WMS * BNS]
+                regs = st[1 + WMS * BNS:]
+                a_regs = [unflat(regs[q * A_LOADS:(q + 1) * A_LOADS]) for q in range_constexpr(NA)]
+                c, a_regs = block(it, stage, a_regs, c)
+                res = yield [(stage + 1) % STAGES] + c + [v for a in a_regs for v in flat(a)]
+            c = res[1:1 + WMS * BNS]
+            regs = res[1 + WMS * BNS:]
+            a_regs = [unflat(regs[q * A_LOADS:(q + 1) * A_LOADS]) for q in range_constexpr(NA)]
+        for it in range_constexpr(L1, KL):
+            c, a_regs = block(it, it % STAGES, a_regs, c)
+
+        # ---------------------------------------------------------- epilogue
+        # lane holds C[m = m_base + i*16 + lane%16][n = row0 + jj*16 + lane//16*4 + (0..3)]
+        c_m = m_base + frag_row
+        c_n = lane // 16 * 4
+
+        def out_off(i, jj, row_stride, elem_base):
+            mm = c_m + i * 16
+            nn = jj * 16 + c_n
+            ok = (mm < m) & (nn < nrows)
+            return ok.select(elem_base + mm * row_stride + row0 + nn, fx.Int32(0x3FFFFFF0 // 4))
+
+        def store_c(vals):
+            for i in range_constexpr(WMS):
+                for jj in range_constexpr(BNS):
+                    v = Vector(vals[i * BNS + jj]).to(fx.BFloat16)
+                    _bstore(v, c_rsrc, out_off(i, jj, n, fx.Int32(0)), c_aux)
+
+        if const_expr(S == 1):
+            store_c(c)
+        else:
+            ws_rsrc = _rsrc(WS, S * m * n * 4)
+            for i in range_constexpr(WMS):
+                for jj in range_constexpr(BNS):
+                    _bstore(c[i * BNS + jj], ws_rsrc, out_off(i, jj, n, ks * (m * n)), AUX_SYS)
+            rocdl.s_waitcnt(vmcnt=0)
+            rocdl.s_barrier()
+            flag = lds + (STAGES * B_STAGE)
+            if tid == 0:
+                ticket = fx.atomic_add(_global_sync_ptr(SEM, band, fx.Int64), fx.Int64(1), syncscope="agent")
+                last = (ticket % S == S - 1).select(fx.Float32(1.0), fx.Float32(0.0))
+                fx.ptr_store(fx.Vector.from_elements([last.to(fx.BFloat16)] * 2, fx.BFloat16), flag)
+            rocdl.s_waitcnt(lgkmcnt=0)  # gfx950 s_barrier does not wait for the LDS write (back-off barrier)
+            rocdl.s_barrier()
+            is_last = fx.ptr_load(flag, result_type=fx.Vector.make_type(2, fx.BFloat16))
+            if Vector(is_last)[0] > fx.BFloat16(0.5):
+                out = []
+                for i in range_constexpr(WMS):
+                    for jj in range_constexpr(BNS):
+                        acc = None
+                        for j in range_constexpr(S):
+                            v = rocdl_d.RawPtrBufferLoadOp(
+                                T.vec(4, T.f32), ws_rsrc,
+                                fx.arith.unwrap(out_off(i, jj, n, fx.Int32(j * m * n)) * 4),
+                                fx.arith.unwrap(fx.Int32(0)), aux=ir.IntegerAttr.get(T.i32, AUX_SYS)).result
+                            v = (ks == j).select(c[i * BNS + jj], v)  # own partial from registers
+                            acc = v if acc is None else std_arith.AddFOp(acc, v).result
+                        out.append(acc)
+                store_c(out)
+
+    @flyc.jit
+    def launch(C: fx.Pointer, A: fx.Pointer, B: fx.Pointer, WS: fx.Pointer, SEM: fx.Pointer, stream: fx.Stream):
+        gemm_ws(C, A, B, WS, SEM).launch(grid=(NB * S, 1, 1), block=(THREADS, 1, 1), stream=stream)
+
+    launch.compile_hints = {
+        "llvm_options": {
+            "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
+            "amdgpu-kernarg-preload-count": 10,
+        }
+    }
+    return launch
