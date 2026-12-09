@@ -90,21 +90,36 @@ def ws_geometry(m, n, k, split_k, m_waves, bands=None, bk=BK):
             "grid": nb * split_k}
 
 
+def chain_schedule(kl, dist, loads):
+    """One stream of loads (blocks dist ahead, `loads` vm ops a block): the vmcnt before block 0, then a block's
+    (block issued or None, vmcnt that leaves block it + 1 landed)."""
+    first = (min(dist, kl) - 1) * loads
+    return first, [(it + dist if it + dist < kl else None, max(0, min(it + dist, kl - 1) - (it + 1)) * loads)
+                   for it in range(kl)]
+
+
 @functools.lru_cache(maxsize=256)
-def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0, sync=0):
+def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0, sync=0, wspec=0):
     """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument.
     sync 1: the band's ticket is taken at the start (its latency hides under the main loop) and each chunk
     publishes (launch, XCC) after its partial; one spin on those S slots both waits for the band and tells
-    whether it shares an XCC (sync 0: ticket after the partial, spin on the count, then read the XCC ids)."""
+    whether it shares an XCC (sync 0: ticket after the partial, spin on the count, then read the XCC ids).
+    wspec 1: one extra wave issues every B DMA; the m_waves compute waves issue only their A DMAs, so their
+    vmcnt no longer waits behind B's HBM loads (loads return in order a wave) and both streams run their own
+    distance (A a_dist blocks, B stages - 1)."""
     assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None, bk)
     BK = bk  # noqa: N806 (the build's K block)
     S, KL, WMS, NBLK, NB, BNS = split_k, g["kl"], g["wms"], g["nblk"], g["bands"], g["bn_steps"]
     STAGES = max(2, min(stages, KL + 1))
-    D = max(1, min(a_dist, STAGES - 2)) if STAGES >= 3 else 1  # A(x) must go out after B(x)
-    THREADS = m_waves * WARP
+    if wspec:  # separate waves, separate vmcnt streams: no ordering between A and B
+        D = max(1, a_dist)
+    else:
+        D = max(1, min(a_dist, STAGES - 2)) if STAGES >= 3 else 1  # A(x) must go out after B(x)
+    NC = m_waves  # compute waves; wspec adds the B loader wave NC
+    THREADS = (NC + (1 if wspec else 0)) * WARP
     BN = BNS * 16
-    ROWS_PER_LOAD = THREADS // (BK // VEC)  # BK / 8 threads cover a row
+    ROWS_PER_LOAD = (WARP if wspec else THREADS) // (BK // VEC)  # BK / 8 threads cover a row
     B_LOADS = (BN + ROWS_PER_LOAD - 1) // ROWS_PER_LOAD
     B_ROWS = B_LOADS * ROWS_PER_LOAD  # staged rows (rows past the band read zero)
     B_STAGE = B_ROWS * BK
@@ -117,7 +132,12 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
     K_BLOCKS16 = BK * 2 // 16
     A_ROWS_PER_DMA = WARP // (BK // VEC)  # rows one wave's 1 KB DMA covers
     A_LOADS = WMS * 16 // A_ROWS_PER_DMA
-    FIRST_WAIT, SCHED = ws_schedule(KL, STAGES, D, A_LOADS, B_LOADS)
+    if wspec:
+        FIRST_A, SCH_A = chain_schedule(KL, D, A_LOADS)
+        FIRST_B, SCH_B = chain_schedule(KL, STAGES - 1, B_LOADS)
+        SCHED = [(a, b, (wa, wb)) for (a, wa), (b, wb) in zip(SCH_A, SCH_B)]
+    else:
+        FIRST_WAIT, SCHED = ws_schedule(KL, STAGES, D, A_LOADS, B_LOADS)
     # the scf.for body is the longest run of identical (issues A, issues B, wait) blocks; the rest unroll
     kinds = [(a is not None, b is not None, w) for a, b, w in SCHED]
     L0, L1 = 0, 0
@@ -218,11 +238,16 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
             return fx.ptr_load(lds + off, result_type=bf16x8)
 
         # ---------------------------------------------------------- B: LDS DMA ring
-        warp_off = rocdl.readfirstlane(T.i64, arith.index_cast(
-            T.i64, fx.Index(wid) * arith.constant(WARP * DMA_BYTES, index=True)))
+        if const_expr(wspec):  # the loader wave issues the whole stage: its lanes, no wave offset
+            warp_off = fx.Int64(0)
+            b_tid, b_threads = lane, WARP
+        else:
+            warp_off = rocdl.readfirstlane(T.i64, arith.index_cast(
+                T.i64, fx.Index(wid) * arith.constant(WARP * DMA_BYTES, index=True)))
+            b_tid, b_threads = tid, THREADS
         b_voff = []
         for ii in range_constexpr(B_LOADS):
-            gt = THREADS * ii + tid
+            gt = b_threads * ii + b_tid
             r = fx.Int32(gt // (BK // VEC))
             col = _swizzle_xor16(r, fx.Int32(gt % (BK // VEC) * DMA_BYTES), fx.Int32(K_BLOCKS16))
             off = (row0 + r) * (k * 2) + k_begin * 2 + col
@@ -230,14 +255,16 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
 
         def dma_b(kblk, stage):
             st_off = arith.index_cast(T.i64, fx.Index(stage) * (B_STAGE * 2))
-            ptr = _gep(_lds_ptr3(lds_i64, fx.Int64(st_off)), warp_off)
+            ptr = _lds_ptr3(lds_i64, fx.Int64(st_off))
+            if const_expr(not wspec):
+                ptr = _gep(ptr, warp_off)
             soff = kbyte(kblk)
             for ii in range_constexpr(B_LOADS):
                 llvm.InlineAsmOp(None, [ptr, fx.arith.unwrap(b_voff[ii]), b_rsrc, soff],
                                  "s_mov_b32 m0, $0\n\tbuffer_load_dwordx4 $1, $2, $3 offen sc0 nt lds",
                                  "s,v,s,s", has_side_effects=True)
                 if const_expr(ii + 1 < B_LOADS):
-                    ptr = _gep(ptr, THREADS * DMA_BYTES)
+                    ptr = _gep(ptr, b_threads * DMA_BYTES)
 
         def load_b_frag(stage, n_step, kk):
             row = n_step * 16 + frag_row
@@ -274,7 +301,24 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
             return c
 
         # ---------------------------------------------------------- pipeline (ws_schedule)
+        is_loader = fx.Int32(wid_u) == NC  # wspec: the B loader wave (uniform a wave)
+
+        def block_wspec(it, stage, c):
+            a, b, (wa, wb) = SCHED[it] if isinstance(it, int) else SCHED[L0]
+            rocdl.s_barrier()  # block `it` is in LDS (the loader waited for it); stage of block it-1 is free
+            if is_loader:
+                if const_expr(b is not None):
+                    rocdl.sched_barrier(0)
+                    dma_b(it + STAGES - 1, (stage + STAGES - 1) % STAGES)
+                vm_wait(wb)
+            else:
+                c = compute(stage, it, c, (lambda: dma_a(it + D)) if a is not None else None, None)
+                vm_wait(wa)
+            return c
+
         def block(it, stage, c):
+            if const_expr(wspec):
+                return block_wspec(it, stage, c)
             a, b, wait = SCHED[it] if isinstance(it, int) else SCHED[L0]
             issue_a = (lambda: dma_a(it + D)) if a is not None else None
             issue_b = None
@@ -286,11 +330,21 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
             vm_wait(wait)
             return c
 
-        for s in range_constexpr(min(STAGES - 1, KL)):
-            dma_b(s, s)
-        for x in range_constexpr(min(D, KL)):
-            dma_a(x)
-        vm_wait(FIRST_WAIT)
+        if const_expr(wspec):
+            if is_loader:
+                for s in range_constexpr(min(STAGES - 1, KL)):
+                    dma_b(s, s)
+                vm_wait(FIRST_B)
+            else:
+                for x in range_constexpr(min(D, KL)):
+                    dma_a(x)
+                vm_wait(FIRST_A)
+        else:
+            for s in range_constexpr(min(STAGES - 1, KL)):
+                dma_b(s, s)
+            for x in range_constexpr(min(D, KL)):
+                dma_a(x)
+            vm_wait(FIRST_WAIT)
         c = [acc0] * (WMS * BNS)
         for it in range_constexpr(L0):
             c = block(it, it % STAGES, c)
@@ -325,9 +379,16 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
                     _bstore(Vector(c[i * BNS + jj]).to(fx.BFloat16), c_rsrc, out_off(i, jj), 0)
         else:
             ws_rsrc = _rsrc(WS, S * NB * FR * 1024)
-            for i in range_constexpr(WMS):
-                for jj in range_constexpr(BNS):
-                    _bstore(c[i * BNS + jj], ws_rsrc, frag_off(ks, i, jj), AUX_SYS)
+            def store_partial():
+                for i in range_constexpr(WMS):
+                    for jj in range_constexpr(BNS):
+                        _bstore(c[i * BNS + jj], ws_rsrc, frag_off(ks, i, jj), AUX_SYS)
+
+            if const_expr(wspec):
+                if fx.Int32(wid_u) < NC:  # the loader wave has no tile
+                    store_partial()
+            else:
+                store_partial()
             if const_expr(LOCAL and not sync):
                 xs_rsrc = _rsrc(WS + S * NB * FR * 256, S * NB * 8)  # after the partials (the launcher's padding)
                 if tid == 0:
