@@ -91,8 +91,11 @@ def ws_geometry(m, n, k, split_k, m_waves, bands=None, bk=BK):
 
 
 @functools.lru_cache(maxsize=256)
-def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0):
-    """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument."""
+def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=0, sync=0):
+    """m: the 16-row bucket (a multiple of 16); the launch passes the actual M <= m as an argument.
+    sync 1: the band's ticket is taken at the start (its latency hides under the main loop) and each chunk
+    publishes (launch, XCC) after its partial; one spin on those S slots both waits for the band and tells
+    whether it shares an XCC (sync 0: ticket after the partial, spin on the count, then read the XCC ids)."""
     assert m % 16 == 0, "build_ws takes the 16-row bucket"
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None, bk)
     BK = bk  # noqa: N806 (the build's K block)
@@ -160,9 +163,14 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
         row0 = blk0 * 16
         nrows = (blk1 * 16 < n).select(blk1 * 16, fx.Int32(n)) - row0  # columns of C this band owns
         k_begin = ks * (KL * BK)
-        if const_expr(LOCAL):
+        if const_expr(LOCAL or (sync and S > 1)):
             my_xcc = fx.Int32(llvm.InlineAsmOp(T.i32, [], "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID)", "=s",
                                                has_side_effects=True).result)
+        if const_expr(sync and S > 1):
+            launch_tag = fx.Int64(0)  # 1 + this launch's index for the band (its semaphore moves by S a launch)
+            if tid == 0:
+                tk0 = fx.atomic_add(_global_sync_ptr(SEM, band, fx.Int64), fx.Int64(1), syncscope="agent")
+                launch_tag = tk0 // S + 1
 
         def kbyte(kblk):  # byte offset of block kblk inside the chunk (the buffer ops' scalar offset)
             return fx.arith.unwrap(fx.Int32(kblk * (BK * 2)))
@@ -320,21 +328,39 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
             for i in range_constexpr(WMS):
                 for jj in range_constexpr(BNS):
                     _bstore(c[i * BNS + jj], ws_rsrc, frag_off(ks, i, jj), AUX_SYS)
-            if const_expr(LOCAL):
+            if const_expr(LOCAL and not sync):
                 xs_rsrc = _rsrc(WS + S * NB * FR * 256, S * NB * 8)  # after the partials (the launcher's padding)
                 if tid == 0:
                     _bstore(fx.Vector.from_elements([my_xcc, my_xcc], fx.Int32), xs_rsrc, (band * S + ks) * 2, AUX_SYS)
             rocdl.s_waitcnt(vmcnt=0)
             rocdl.s_barrier()
-            if tid == 0:  # the band's S partials are out once its semaphore has advanced by S this launch
-                tk = fx.atomic_add(_global_sync_ptr(SEM, band, fx.Int64), fx.Int64(1), syncscope="agent")
-                target = tk - tk % S + S
-                cur = tk + 1
-                while cur < target:  # spin, as the FT split-K protocol does: all S chunks are resident
-                    cur = fx.generic_load(_global_sync_ptr(SEM, band, fx.Int64),
-                                          memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
-            rocdl.sched_barrier(0)
-            rocdl.s_barrier()
+            if const_expr(sync):
+                # publish (XCC, launch) once the partial is out; wait for the band's S slots of this launch
+                ncolo = fx.Int32(0)
+                if tid == 0:
+                    fx.generic_store(_global_sync_ptr(WS + S * NB * FR * 256, band * S + ks, fx.Int64),
+                                     fx.Int64(my_xcc) * (1 << 32) + launch_tag, memory_order=fx.AtomicOrdering.Monotonic,
+                                     syncscope="agent")
+                    for j in range_constexpr(S):
+                        xv = fx.Int64(-1)
+                        while xv % (1 << 32) != launch_tag:  # atomic loads: re-read every turn
+                            xv = fx.generic_load(_global_sync_ptr(WS + S * NB * FR * 256, band * S + j, fx.Int64),
+                                                 memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
+                        ncolo = ncolo + (fx.Int32(xv // (1 << 32)) == my_xcc).select(fx.Int32(1), fx.Int32(0))
+                    fx.ptr_store(fx.Vector.from_elements([fx.Float32(ncolo).to(fx.BFloat16)] * 2, fx.BFloat16), lds)
+                rocdl.s_waitcnt(lgkmcnt=0)  # gfx950 s_barrier does not wait for the LDS write (back-off barrier)
+                rocdl.s_barrier()
+                n_colo = Vector(fx.ptr_load(lds, result_type=fx.Vector.make_type(2, fx.BFloat16)))[0]
+            else:
+                if tid == 0:  # the band's S partials are out once its semaphore has advanced by S this launch
+                    tk = fx.atomic_add(_global_sync_ptr(SEM, band, fx.Int64), fx.Int64(1), syncscope="agent")
+                    target = tk - tk % S + S
+                    cur = tk + 1
+                    while cur < target:  # spin, as the FT split-K protocol does: all S chunks are resident
+                        cur = fx.generic_load(_global_sync_ptr(SEM, band, fx.Int64),
+                                              memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
+                rocdl.sched_barrier(0)
+                rocdl.s_barrier()
             US = (FR * WARP + S - 1) // S  # this chunk sums fragment lanes [ks * US, (ks + 1) * US)
             u_hi = (ks * US + US < FR * WARP).select(ks * US + US, fx.Int32(FR * WARP))
 
@@ -362,7 +388,12 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
                         fsum = std_arith.AddFOp(fsum, vals[q * S + j]).result
                     _bstore(Vector(fsum).to(fx.BFloat16), c_rsrc, ok.select(mm * n + row0 + nn, fx.Int32(0x3FFFFFF0 // 4)), 0)
 
-            if const_expr(LOCAL):
+            if const_expr(LOCAL and sync):
+                if n_colo > fx.BFloat16(S - 0.5):  # every writer on this XCC: its write-through is in this L2
+                    reduce_lanes(1)
+                else:
+                    reduce_lanes(AUX_SYS)
+            elif const_expr(LOCAL):
                 n_here = fx.Int32(0)
                 for j in range_constexpr(S):
                     xv = rocdl_d.RawPtrBufferLoadOp(T.i32, xs_rsrc, fx.arith.unwrap(fx.Int32((band * S + j) * 8)),

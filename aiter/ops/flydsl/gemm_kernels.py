@@ -330,7 +330,8 @@ def flydsl_hgemm(
         if bias is not None or out_dtype not in (None, a.dtype):
             raise ValueError("ws HGEMM has no bias and writes the input dtype")
         kw = ws_name_kwargs({"split_k": split_k, "m_waves": m_waves, "stages": stages, "block_n": block_n,
-                             "block_k": block_k, "n_waves": n_waves, "k_waves": k_waves, "k_stagger": k_stagger})
+                             "block_k": block_k, "n_waves": n_waves, "k_waves": k_waves, "k_stagger": k_stagger,
+                             "group_m": group_m})
         with torch.cuda.stream(launch_stream):
             a = a if a.is_contiguous() else a.contiguous()
             b = b if b.is_contiguous() else b.contiguous()
