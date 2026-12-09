@@ -108,3 +108,16 @@ def test_ws_matches_fp32(m, m_waves, n, k, s, red, plt):
     err = (outs[0].float() - ref).norm() / ref.norm()
     assert err <= 1.05 * one, (err.item(), one.item())  # fp32 partials, one rounding
     assert all(torch.equal(o, outs[0]) for o in outs)  # fixed-order reduction: deterministic
+
+
+def test_ws_name_fields():
+    """A ws tuned name's fields map onto the measured configuration family (a_lds, plt 1, red 1)."""
+    from aiter.ops.flydsl.gemm_a16w16_ws import ws_name_kwargs, ws_name_supported
+
+    p = {"dtype": "bf16", "out_dtype": "bf16", "target_gfx": "gfx950", "has_bias": False, "block_m": 256, "block_n": 0,
+         "block_k": 64, "stages": 4, "split_k": 4, "m_waves": 3, "n_waves": 2, "k_waves": 3, "group_m": 0,
+         "k_stagger": 0, "b_non_temporal": False}
+    assert ws_name_supported(p)
+    assert ws_name_kwargs(p) == {"split_k": 4, "m_waves": 3, "stages": 4, "bands": 0, "bk": 64, "a_dist": 2,
+                                 "local": 2, "kst": 0, "a_lds": 1, "plt": 1, "red": 1}
+    assert not ws_name_supported(dict(p, block_k=96)) and not ws_name_supported(dict(p, has_bias=True))
