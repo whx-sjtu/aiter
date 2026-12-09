@@ -90,7 +90,7 @@ def ws_geometry(m, n, k, split_k, m_waves, bands=None):
 
 
 @functools.lru_cache(maxsize=256)
-def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1):
+def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0):
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None)
     S, KL, WMS, NBLK, NB, BNS = split_k, g["kl"], g["wms"], g["nblk"], g["bands"], g["bn_steps"]
     STAGES = max(2, min(stages, KL + 1))
@@ -231,7 +231,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1):
                 if const_expr(kk + 1 < BK // 32):
                     nxt = [load_b_frag(s, jj, kk + 1) for jj in range_constexpr(BNS)]
                 rocdl.sched_barrier(0)
-                for i in range_constexpr(WMS):
+                for i in range_constexpr(WMS if dbg != 2 else 0):  # dbg 2: no MFMA (data movement alone)
                     for jj in range_constexpr(BNS):
                         c[i * BNS + jj] = mfma(a_cur[i][kk], bf[jj], c[i * BNS + jj])
                 rocdl.sched_barrier(0)
@@ -298,7 +298,12 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1):
                     v = Vector(vals[i * BNS + jj]).to(fx.BFloat16)
                     _bstore(v, c_rsrc, out_off(i, jj, n, fx.Int32(0)), c_aux)
 
-        if const_expr(S == 1):
+        if const_expr(dbg == 1):  # dbg 1: main loop alone: one fp32x4 a lane keeps the MFMAs live, no C
+            acc = c[0]
+            for q in range_constexpr(1, WMS * BNS):
+                acc = std_arith.AddFOp(acc, c[q]).result
+            _bstore(acc, _rsrc(WS, 256 * THREADS * 16), pid * (THREADS * 4) + fx.Int32(tid) * 4, 0)
+        elif const_expr(S == 1):
             store_c(c)
         else:
             ws_rsrc = _rsrc(WS, S * m * n * 4)
