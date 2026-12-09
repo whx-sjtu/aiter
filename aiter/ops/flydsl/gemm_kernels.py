@@ -18,7 +18,7 @@ from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .gemm_a16w16_band import band_stream_name_supported, gemm_a16w16_band
 from .gemm_a16w16_gfx1250 import gemm_a16w16 as gemm_a16w16_gfx1250
-from .gemm_a16w16_ws import gemm_a16w16_ws, ws_name_supported
+from .gemm_a16w16_ws import gemm_a16w16_ws, ws_name_kwargs, ws_name_supported
 from .kernels.gemm_a16w16_gfx950 import (
     SPLIT_K_SEMAPHORE_MAX_LEN,
     gemm_a16w16,
@@ -214,7 +214,7 @@ def _validate_k_stagger(k_stagger, gfx, policy):
     if not isinstance(k_stagger, int) or isinstance(k_stagger, bool) or k_stagger < 0:
         raise ValueError("k_stagger must be a non-negative integer")
     if k_stagger and (gfx != "gfx950" or policy == SKINNY_POLICY):
-        raise ValueError("k_stagger supports gfx950 ft/ht/hti/bs policies only")
+        raise ValueError("k_stagger supports gfx950 ft/ht/hti/bs/ws policies only")
 
 
 def _validate_b_non_temporal(value, gfx, policy):
@@ -325,14 +325,16 @@ def flydsl_hgemm(
                 stream=launch_stream,
             )
     if policy == "ws":
-        # Weight-stream split-K (gemm_a16w16_ws.py): the name's t<256>x<bands>x128x<stages>_ks<split_k>
-        # _w<m_waves>x1x1; bands 0 = 256 // split_k. Contiguous copies first, as on the FT path.
+        # Weight-stream split-K (gemm_a16w16_ws.py, ws_name_supported for the name's fields). Contiguous
+        # copies first, as on the FT path.
         if bias is not None or out_dtype not in (None, a.dtype):
             raise ValueError("ws HGEMM has no bias and writes the input dtype")
+        kw = ws_name_kwargs({"split_k": split_k, "m_waves": m_waves, "stages": stages, "block_n": block_n,
+                             "block_k": block_k, "n_waves": n_waves, "k_waves": k_waves, "k_stagger": k_stagger})
         with torch.cuda.stream(launch_stream):
             a = a if a.is_contiguous() else a.contiguous()
             b = b if b.is_contiguous() else b.contiguous()
-            return gemm_a16w16_ws(a, b, out, split_k=split_k, m_waves=m_waves, stages=stages, bands=block_n)
+            return gemm_a16w16_ws(a, b, out, **kw)
     if policy == "bs":
         # A tuned row can serve strided inputs too. Preserve the legacy
         # public HGEMM normalization; only the device kernel requires

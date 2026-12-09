@@ -27,22 +27,30 @@ def _ws_buffers(stream, device, n, split_k):
 
 
 def ws_name_supported(params):
-    """Tuned-name fields a ws row may carry: t256x<bands>x128x<stages>_ks<split_k>_w<m_waves>x1x1, BF16 in
-    and out, no bias, gm0, gfx950. M, N and K are checked at launch (ws_geometry)."""
+    """Tuned-name fields of a ws row: t256x<bands>x<bk>x<stages>_ks<split_k>_w<m_waves>x<a_dist>x<local + 1>
+    [_stg<kst>], BF16 in and out, no bias, gm0, gfx950; a ws row always runs A through LDS (a_lds) with
+    fragment-layout partials and the spread reduction (plt 1, red 1). M, N, K are checked at launch."""
     return (
         params["dtype"] == params["out_dtype"] == "bf16"
         and params["target_gfx"] == "gfx950"
         and not params["has_bias"]
         and params["block_m"] == 256
-        and params["block_k"] == 128
-        and params["n_waves"] == params["k_waves"] == 1
+        and params["block_k"] in (64, 128)
+        and 1 <= params["n_waves"] <= 3
+        and 1 <= params["k_waves"] <= 3
         and 1 <= params["m_waves"] <= 16
         and params["split_k"] >= 1
         and params["stages"] >= 2
         and params["group_m"] == 0
-        and not params["k_stagger"]
         and not params["b_non_temporal"]
     )
+
+
+def ws_name_kwargs(params):
+    """gemm_a16w16_ws keyword arguments a ws tuned name stands for (see ws_name_supported)."""
+    return {"split_k": params["split_k"], "m_waves": params["m_waves"], "stages": params["stages"],
+            "bands": params["block_n"], "bk": params["block_k"], "a_dist": params["n_waves"],
+            "local": params["k_waves"] - 1, "kst": params["k_stagger"], "a_lds": 1, "plt": 1, "red": 1}
 
 
 def gemm_a16w16_ws(a, b, out=None, *, split_k=4, m_waves=4, stages=3, bands=0, c_aux=0, xmap=1, dbg=0, red=0,
