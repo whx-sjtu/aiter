@@ -90,7 +90,7 @@ def ws_geometry(m, n, k, split_k, m_waves, bands=None):
 
 
 @functools.lru_cache(maxsize=256)
-def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0):
+def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0, red=0):
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None)
     S, KL, WMS, NBLK, NB, BNS = split_k, g["kl"], g["wms"], g["nblk"], g["bands"], g["bn_steps"]
     STAGES = max(2, min(stages, KL + 1))
@@ -299,10 +299,10 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0)
                     _bstore(v, c_rsrc, out_off(i, jj, n, fx.Int32(0)), c_aux)
 
         if const_expr(dbg == 1):  # dbg 1: main loop alone: one fp32x4 a lane keeps the MFMAs live, no C
-            acc = c[0]
+            dsum = c[0]
             for q in range_constexpr(1, WMS * BNS):
-                acc = std_arith.AddFOp(acc, c[q]).result
-            _bstore(acc, _rsrc(WS, 256 * THREADS * 16), pid * (THREADS * 4) + fx.Int32(tid) * 4, 0)
+                dsum = std_arith.AddFOp(dsum, c[q]).result
+            _bstore(dsum, _rsrc(WS, 256 * THREADS * 16), pid * (THREADS * 4) + fx.Int32(tid) * 4, 0)
         elif const_expr(S == 1):
             store_c(c)
         else:
@@ -313,6 +313,34 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0)
             rocdl.s_waitcnt(vmcnt=0)
             rocdl.s_barrier()
             flag = lds + (STAGES * B_STAGE)
+        if const_expr(S > 1 and red == 1 and dbg != 1):
+            # red 1: every K chunk waits for the band's S partials (spin on the monotonic semaphore, as the FT
+            # split-K protocol does) and sums its 1/S of the rows: the S-1 tile reads spread over S CUs
+            if tid == 0:
+                tk = fx.atomic_add(_global_sync_ptr(SEM, band, fx.Int64), fx.Int64(1), syncscope="agent")
+                target = tk - tk % S + S
+                cur = tk + 1
+                while cur < target:
+                    cur = fx.generic_load(_global_sync_ptr(SEM, band, fx.Int64),
+                                          memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
+            rocdl.sched_barrier(0)
+            rocdl.s_barrier()
+            RS = (m + S - 1) // S
+            C4 = BN // 4
+            r_lo = ks * RS
+            for q in range_constexpr((RS * C4 + THREADS - 1) // THREADS):
+                e = fx.Int32(q * THREADS + tid)
+                rr = r_lo + e // C4
+                cc = e % C4 * 4
+                ok = (e < RS * C4) & (rr < m) & (rr < r_lo + RS) & (cc < nrows)
+                rsum = None
+                for j in range_constexpr(S):
+                    off = ok.select((j * m * n + rr * n + row0 + cc) * 4, fx.Int32(0x3FFFFFF0))
+                    rv = rocdl_d.RawPtrBufferLoadOp(T.vec(4, T.f32), ws_rsrc, fx.arith.unwrap(off), fx.arith.unwrap(fx.Int32(0)),
+                                                    aux=ir.IntegerAttr.get(T.i32, AUX_SYS)).result
+                    rsum = rv if rsum is None else std_arith.AddFOp(rsum, rv).result
+                _bstore(Vector(rsum).to(fx.BFloat16), c_rsrc, ok.select(rr * n + row0 + cc, fx.Int32(0x3FFFFFF0 // 4)), c_aux)
+        elif const_expr(S > 1 and dbg != 1):
             if tid == 0:
                 ticket = fx.atomic_add(_global_sync_ptr(SEM, band, fx.Int64), fx.Int64(1), syncscope="agent")
                 last = (ticket % S == S - 1).select(fx.Float32(1.0), fx.Float32(0.0))

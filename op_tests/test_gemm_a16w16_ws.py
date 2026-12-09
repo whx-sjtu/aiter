@@ -50,14 +50,15 @@ def _gpu_ok():
 @pytest.mark.skipif(not _gpu_ok(), reason="gfx950 with 256 CUs")
 @pytest.mark.parametrize("m,m_waves", [(144, 3), (240, 4), (37, 1)])
 @pytest.mark.parametrize("n,k,s", [(6016, 7168, 4), (7168, 3584, 2), (7168, 768, 1), (6284, 7168, 4)])
-def test_ws_matches_fp32(m, m_waves, n, k, s):
+@pytest.mark.parametrize("red", [0, 1])
+def test_ws_matches_fp32(m, m_waves, n, k, s, red):
     from aiter.ops.flydsl.gemm_a16w16_ws import gemm_a16w16_ws
 
     torch.manual_seed(0)
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     w = (torch.randn(n, k, device="cuda") / k**0.5).to(torch.bfloat16)
     ref = x.float() @ w.float().t()
-    outs = [gemm_a16w16_ws(x, w, split_k=s, m_waves=m_waves) for _ in range(3)]
+    outs = [gemm_a16w16_ws(x, w, split_k=s, m_waves=m_waves, red=red) for _ in range(3)]
     torch.cuda.synchronize()
     one = (ref.bfloat16().float() - ref).norm() / ref.norm()
     err = (outs[0].float() - ref).norm() / ref.norm()
