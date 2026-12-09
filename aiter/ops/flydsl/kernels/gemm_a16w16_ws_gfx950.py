@@ -90,7 +90,7 @@ def ws_geometry(m, n, k, split_k, m_waves, bands=None):
 
 
 @functools.lru_cache(maxsize=256)
-def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0):
+def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1):
     g = ws_geometry(m, n, k, split_k, m_waves, bands or None)
     S, KL, WMS, NBLK, NB, BNS = split_k, g["kl"], g["wms"], g["nblk"], g["bands"], g["bn_steps"]
     STAGES = max(2, min(stages, KL + 1))
@@ -102,7 +102,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0):
     B_STAGE = B_ROWS * BK
     LDS_ELEMS = STAGES * B_STAGE + 8  # + a flag word (the last-arrival broadcast)
     assert LDS_ELEMS * 2 <= 160 * 1024, "B ring does not fit LDS"
-    XCD_MAP = (NB * S) % 8 == 0 and 8 % S == 0
+    XCD_MAP = bool(xmap) and (NB * S) % 8 == 0 and 8 % S == 0
     K_BLOCKS16 = BK * 2 // 16
     # A one block ahead. Two ahead would leave A loads in flight across the loop back edge, where the
     # compiler copies loop-carried registers it believes loaded (run/decgemm/isa_check.py flags it, 12-09).
