@@ -441,9 +441,14 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
                     fx.generic_store(_global_sync_ptr(WS + S * NB * FR * 256, band * S + ks, fx.Int64),
                                      fx.Int64(my_xcc) * (1 << 32) + launch_tag, memory_order=fx.AtomicOrdering.Monotonic,
                                      syncscope="agent")
+                    # all S slots in one round trip; a slot not yet of this launch is re-read until it is (atomic
+                    # loads: re-read every turn). The S one-by-one spins cost S serial round trips (ISA, 12-09).
+                    xs = [fx.generic_load(_global_sync_ptr(WS + S * NB * FR * 256, band * S + j, fx.Int64),
+                                          memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
+                          for j in range_constexpr(S)]
                     for j in range_constexpr(S):
-                        xv = fx.Int64(-1)
-                        while xv % (1 << 32) != launch_tag:  # atomic loads: re-read every turn
+                        xv = xs[j]
+                        while xv % (1 << 32) != launch_tag:
                             xv = fx.generic_load(_global_sync_ptr(WS + S * NB * FR * 256, band * S + j, fx.Int64),
                                                  memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
                         ncolo = ncolo + (fx.Int32(xv // (1 << 32)) == my_xcc).select(fx.Int32(1), fx.Int32(0))
@@ -536,8 +541,12 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, bk=BK, a_dist=1, local=
                             fx.generic_store(_global_sync_ptr(WS + S * NB * FR * 256, S * NB + band * S + ks, fx.Int64),
                                              fx.Int64(my_xcc) * (1 << 32) + launch_tag,
                                              memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
+                            xs2 = [fx.generic_load(_global_sync_ptr(WS + S * NB * FR * 256, S * NB + band * S + j,
+                                                                    fx.Int64),
+                                                   memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent")
+                                   for j in range_constexpr(S)]
                             for j in range_constexpr(S):
-                                xw = fx.Int64(-1)
+                                xw = xs2[j]
                                 while xw % (1 << 32) != launch_tag:
                                     xw = fx.generic_load(_global_sync_ptr(WS + S * NB * FR * 256, S * NB + band * S + j,
                                                                           fx.Int64),
