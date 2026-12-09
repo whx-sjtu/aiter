@@ -121,7 +121,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
     B_ROWS = B_LOADS * ROWS_PER_LOAD  # staged rows (rows past the band read zero)
     B_STAGE = B_ROWS * BK
     A_RING = (D + 1) * m_waves * WMS * 16 * BK if a_lds else 0  # a_lds: each wave's rows, D + 1 blocks
-    LDS_ELEMS = STAGES * B_STAGE + A_RING + 8  # + a flag word (the last-arrival broadcast)
+    LDS_ELEMS = STAGES * B_STAGE + A_RING  # the last-arrival flag reuses the B ring after the loop
     assert LDS_ELEMS * 2 <= 160 * 1024, "B ring does not fit LDS"
     LOCAL = bool(local) and S > 1 and NB % 8 == 0 and plt == 1 and red == 1
     XCD_MAP = bool(xmap) and not LOCAL and (NB * S) % 8 == 0 and 8 % S == 0
@@ -412,7 +412,7 @@ def build_ws(m, n, k, split_k, m_waves, stages, bands=0, c_aux=0, xmap=1, dbg=0,
                     _bstore(fx.Vector.from_elements([my_xcc, my_xcc], fx.Int32), xs_rsrc, (band * S + ks) * 2, AUX_SYS)
             rocdl.s_waitcnt(vmcnt=0)
             rocdl.s_barrier()
-            flag = lds + (STAGES * B_STAGE)
+            flag = lds  # B ring stage 0: no wave reads the ring after the barrier above
         if const_expr(S > 1 and red == 1 and not dbg & 1 and plt == 1):
             if tid == 0:  # as red 1 below; then 1/S of the band's fragment lanes
                 tk = fx.atomic_add(_global_sync_ptr(SEM, band, fx.Int64), fx.Int64(1), syncscope="agent")
