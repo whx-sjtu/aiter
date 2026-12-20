@@ -38,6 +38,10 @@ def gemm_a16w16_asm_has_kernel(
     GPUs: asking the device there aborts the process."""
 
 
+# gemm_a16w16_asm writes out at out's row stride, so out may be a column slice of a wider row-major
+# result (callers that split N into an asm-tiled head and a tail write both straight into it).
+ASM_OUT_ROW_STRIDE = True
+
 # Semaphore workspace shape for ASM SplitK kernels.
 # The kernel indexes into a flat array of size rows*cols; candidates whose
 # grid (gdx*gdy) exceeds this limit must be skipped to avoid out-of-bounds writes.
