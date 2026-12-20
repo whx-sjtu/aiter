@@ -826,7 +826,8 @@ def test_asm_out_row_stride():
     """out is the first N columns of a wider row-major tensor, for every kernel
     in the table: its rows land at out's row stride and the other columns of
     the wider tensor stay unwritten. Row stride 284: a bf16 row then starts
-    8 bytes off a 16-byte boundary, as in an [M, 6284] output split at 6144."""
+    8 bytes off a 16-byte boundary, as in an [M, 6284] output split at 6144.
+    Also a single row whose row stride is not N."""
     n, k, pad = 256, 128, 28
     for split_k, otype in ((False, dtypes.bf16), (True, dtypes.fp32)):
         for kn in _asm_kernels(split_k):
@@ -840,6 +841,17 @@ def test_asm_out_row_stride():
                 x, w, wide[:, :n], kn.knl_name, bool(kn.bPreshuffle), split, case
             )
             assert wide[:, n:].isnan().all(), f"asm {kn.knl_name} {case}: wrote past N"
+            # one row whose row stride is 1, not N: torch calls it contiguous
+            row = torch.empty(n, 1, dtype=otype, device="cuda").t()
+            _check_asm_exact(
+                x[:1],
+                w,
+                row,
+                kn.knl_name,
+                bool(kn.bPreshuffle),
+                split,
+                "1 row, stride 1",
+            )
 
 
 parser = argparse.ArgumentParser(

@@ -243,7 +243,9 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                 "GEMM A16W16 asm: out must be Float32 or Bf16, got ", AiterDtype_to_str(out->dtype()));
 
     // out may be a column slice of a wider row-major tensor: its row stride is the kernel's ldd.
-    AITER_CHECK(out->stride(1) == 1 && out->stride(0) >= B->size(0),
+    // A single row's stride is arbitrary in torch (a contiguous [1, N] may have any), so it keeps N.
+    const int64_t ldd = A->size(0) > 1 ? out->stride(0) : B->size(0);
+    AITER_CHECK(out->stride(1) == 1 && ldd >= B->size(0),
                 "GEMM A16W16 asm: out must have unit column stride and a row stride >= N");
     const HipDeviceGuard device_guard(A->device_id);
 
@@ -265,7 +267,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     args.beta       = 0.0f;
     args.stride_A0  = A->stride(0) * A->element_size();
     args.stride_B0  = B->stride(0) * B->element_size();
-    args.stride_C0 = args.stride_D0 = out->stride(0) * out->element_size();
+    args.stride_C0 = args.stride_D0 = ldd * out->element_size();
     args.M                          = Mdim;
     args.N                          = Ndim;
     args.K                          = Kdim;
