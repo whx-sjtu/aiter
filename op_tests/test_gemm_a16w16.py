@@ -822,6 +822,26 @@ def test_asm_last_tile_at_allocation_end():
                 )
 
 
+def test_asm_out_row_stride():
+    """out is the first N columns of a wider row-major tensor, for every kernel
+    in the table: its rows land at out's row stride and the other columns of
+    the wider tensor stay unwritten. Row stride 284: a bf16 row then starts
+    8 bytes off a 16-byte boundary, as in an [M, 6284] output split at 6144."""
+    n, k, pad = 256, 128, 28
+    for split_k, otype in ((False, dtypes.bf16), (True, dtypes.fp32)):
+        for kn in _asm_kernels(split_k):
+            m = 2 * kn.tileM + 1
+            x = torch.randn(m, k, dtype=dtypes.bf16, device="cuda")
+            w = torch.randn(n, k, dtype=dtypes.bf16, device="cuda")
+            wide = torch.full((m, n + pad), float("nan"), dtype=otype, device="cuda")
+            case = f"out row stride {n + pad} {(m, n, k)} {otype}"
+            split = 2 if split_k else 1
+            _check_asm_exact(
+                x, w, wide[:, :n], kn.knl_name, bool(kn.bPreshuffle), split, case
+            )
+            assert wide[:, n:].isnan().all(), f"asm {kn.knl_name} {case}: wrote past N"
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of a16w16_gemm_test",
@@ -831,16 +851,17 @@ parser.add_argument(
     "--test",
     type=str,
     nargs="*",
-    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g"],
-    default=["normal", "asm_4g"],
+    choices=["normal", "skinny", "out", "empty", "compile", "asm_4g", "asm_stride"],
+    default=["normal", "asm_4g", "asm_stride"],
     help="""Select test to run.
-    e.g.: -t normal asm_4g    # default
+    e.g.: -t normal asm_4g asm_stride    # default
           or -t skinny
           or -t out    # tgemm.mm(out=) on every backend
           or -t empty    # M=0 (idle data-parallel rank) on every tuned backend
           or -t compile    # torch.compile with weights/biases in one storage
           or -t asm_4g    # asm with A or out of 4 GiB, and A ending
-                          # an allocation with a 1-row last tile""",
+                          # an allocation with a 1-row last tile
+          or -t asm_stride    # asm with out a column slice of a wider tensor""",
 )
 parser.add_argument(
     "-d",
@@ -935,6 +956,8 @@ for test in args.test:
     elif test == "asm_4g":
         test_asm_last_tile_at_allocation_end()
         test_asm_4gib_operands()
+    elif test == "asm_stride":
+        test_asm_out_row_stride()
 df = pd.DataFrame(df)
 df_md = df.to_markdown(index=False)
 aiter.logger.info("gemm_a16w16 summary (markdown):\n%s", df_md)
