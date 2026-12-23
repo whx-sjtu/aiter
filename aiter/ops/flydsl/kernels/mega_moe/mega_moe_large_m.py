@@ -7227,8 +7227,8 @@ class LargeMRuntime:
 
     def _shared_dense(self, shared, rows, start, out):
         """The shared expert's dense launches, the model's own: group-32 MXFP8 gate_up GEMM on (16, 16)-
-        preshuffled weights, clamped SiLU-mul, MXFP8 quant, down GEMM; the BF16 rows from ``start`` of the call's
-        ``rows`` into those rows of ``out``."""
+        preshuffled weights, clamped SiLU-mul, MXFP8 quant (or ``shared.gate_up_act`` for those three when it
+        returns a result), down GEMM; the BF16 rows from ``start`` of the call's ``rows`` into those rows of ``out``."""
         from aiter import silu_and_mul
         from aiter.ops.gemm_op_a8w8 import (
             gemm_a8w8_blockscale,
@@ -7239,13 +7239,18 @@ class LargeMRuntime:
         x_q = shared.x_fp8.view(f8).view(rows, self.model_dim)[start:]
         x_scale = shared.x_scale.view(e8).view(rows, self.model_dim // 32)[start:]
         rows -= start
-        gate_up = gemm_a8w8_blockscale(
-            x_q, shared.gate_up.view(f8).view(2 * self.inter_dim, self.model_dim), x_scale,
-            shared.gate_up_scale.view(e8).view(2 * self.inter_dim // 32, self.model_dim // 32),
-            dtype=torch.bfloat16, isBpreshuffled=True)
-        mid = torch.empty((rows, self.inter_dim), dtype=torch.bfloat16, device=self.dev)
-        silu_and_mul(mid, gate_up, self.swiglu_limit)
-        mid_q, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
+        act = shared.gate_up_act
+        fused = None if act is None else act(x_q, x_scale.view(torch.uint8))
+        if fused is not None:
+            mid_q, mid_scale = fused
+        else:
+            gate_up = gemm_a8w8_blockscale(
+                x_q, shared.gate_up.view(f8).view(2 * self.inter_dim, self.model_dim), x_scale,
+                shared.gate_up_scale.view(e8).view(2 * self.inter_dim // 32, self.model_dim // 32),
+                dtype=torch.bfloat16, isBpreshuffled=True)
+            mid = torch.empty((rows, self.inter_dim), dtype=torch.bfloat16, device=self.dev)
+            silu_and_mul(mid, gate_up, self.swiglu_limit)
+            mid_q, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
         gemm_a8w8_blockscale_bpreshuffle(
             mid_q, shared.down.view(f8).view(self.model_dim, self.inter_dim), mid_scale.view(e8),
             shared.down_scale.view(e8).view(self.model_dim // 32, self.inter_dim // 32),

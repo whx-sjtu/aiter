@@ -218,6 +218,11 @@ class SharedExpertInput:
     block_major_shared_scales' order); ``down`` / ``down_scale``: the same for ``[model_dim, inter]``.
     ``routed_fp4`` (optional, MiniMax-M3.1 EP8 m31_full_a4w4): pack_m31_routed_fp4 of the same BF16 rows, which the
     routed experts then read; it never replaces the shared expert's MXFP8 input.
+    ``gate_up_act`` (optional): ``(x_fp8 rows [r, model_dim], x_scale rows as uint8 [r, model_dim / 32]) -> (E4M3
+    [r, inter], row-major E8M0 [r, inter / 32]) | None``, the gate_up GEMM's clamped SiLU-mul as group-32 MXFP8 in
+    one call (e.g. a GEMM with the activation and the quant as its epilogue). The large-input route's dense launches
+    (``_shared_dense``) run it in place of the gate_up GEMM, ``silu_and_mul`` and the quant, and run those when it
+    returns None; the kernels' own shared tiles never call it.
     """
 
     def __init__(
@@ -230,11 +235,13 @@ class SharedExpertInput:
         down_scale,
         *,
         routed_fp4=None,
+        gate_up_act=None,
     ):
         self.x_fp8, self.x_scale = x_fp8, x_scale
         self.gate_up, self.gate_up_scale = gate_up, gate_up_scale
         self.down, self.down_scale = down, down_scale
         self.routed_fp4 = routed_fp4
+        self.gate_up_act = gate_up_act
 
     def violation(
         self,

@@ -686,6 +686,86 @@ def test_large_route_takes_shared_in(
         )
 
 
+@pytest.mark.parametrize("act", ["fused", "declines", None])
+def test_large_route_dense_takes_gate_up_act(monkeypatch, act):
+    """``SharedExpertInput(gate_up_act=)``: the dense launches call it on the rows from ``start`` and hand its MXFP8
+    pair to the down GEMM in place of the gate_up GEMM, ``silu_and_mul`` and the quant; when it returns None (or
+    there is none) those three run."""
+    import aiter
+    from aiter.ops import gemm_op_a8w8
+
+    rows, start = 600, 192
+    n = rows - start
+    e8 = torch.float8_e8m0fnu
+    calls, down = [], []
+    fused = (
+        torch.ones(n, INTER_DIM, dtype=torch.uint8),
+        torch.ones(n, INTER_DIM // 32, dtype=torch.uint8),
+    )
+    quant = (
+        torch.zeros(n, INTER_DIM, dtype=torch.uint8),
+        torch.zeros(n, INTER_DIM // 32, dtype=torch.uint8),
+    )
+
+    def gate_up_act(x_q, x_scale):
+        calls.append(("act", x_q.shape, x_q.data_ptr(), x_scale.shape, x_scale.dtype))
+        return fused if act == "fused" else None
+
+    def gate_up(x_q, w, x_scale, w_scale, dtype, isBpreshuffled):
+        calls.append("gate_up")
+        return torch.zeros(x_q.shape[0], 2 * INTER_DIM, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(gemm_op_a8w8, "gemm_a8w8_blockscale", gate_up)
+    monkeypatch.setattr(
+        aiter, "silu_and_mul", lambda out, x, limit: calls.append("silu_and_mul")
+    )
+    monkeypatch.setattr(
+        large, "per_1x32_mx_quant", lambda x, quant_mode: calls.append("quant") or quant
+    )
+    monkeypatch.setattr(
+        gemm_op_a8w8,
+        "gemm_a8w8_blockscale_bpreshuffle",
+        lambda a, w, a_scale, w_scale, dtype, out: down.append((a, a_scale, out.shape)),
+    )
+    s = _shared(rows)
+    shared = SharedExpertInput(
+        s.x_fp8,
+        s.x_scale,
+        *_weights(s),
+        gate_up_act=None if act is None else gate_up_act
+    )
+    stub = types.SimpleNamespace(
+        dev=CPU, swiglu_limit=7.0, model_dim=MODEL_DIM, inter_dim=INTER_DIM
+    )
+    LargeMRuntime._shared_dense(
+        stub, shared, rows, start, torch.empty(rows, MODEL_DIM, dtype=torch.bfloat16)
+    )
+
+    entry = [
+        (
+            "act",
+            (n, MODEL_DIM),
+            s.x_fp8.data_ptr() + start * MODEL_DIM,
+            (n, MODEL_DIM // 32),
+            torch.uint8,
+        )
+    ]
+    chain = ["gate_up", "silu_and_mul", "quant"]
+    want = {
+        "fused": (entry, fused),
+        "declines": (entry + chain, quant),
+        None: (chain, quant),
+    }[act]
+    assert calls == want[0]
+    ((a, a_scale, out_shape),) = down
+    assert (
+        a is want[1][0]
+        and a_scale.dtype == e8
+        and a_scale.data_ptr() == want[1][1].data_ptr()
+    )
+    assert out_shape == (n, MODEL_DIM)
+
+
 def test_shared_in_is_prepared_on_first_use(monkeypatch):
     """A runtime holds no shared_in workspace and preloads no shared_in kernel until prepare_shared_in(), which the
     first forward with shared_in calls; it then points every dispatch table at the workspace, in place.
