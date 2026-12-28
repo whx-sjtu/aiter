@@ -251,7 +251,7 @@ def _mqa_logits_mxfp4_launch(
         block_tables.data_ptr(),
         query_start_loc.data_ptr(),
         row_ends.data_ptr(),
-        cta_info.data_ptr() if schedule_mode == TABLE else 0,
+        cta_info.data_ptr() if schedule_mode == TABLE or cta_info.numel() else 0,
         out.data_ptr(),
         out_offsets.data_ptr() if flat else 0,
         kv_cache.numel(),
@@ -815,8 +815,13 @@ def mqa_logits_mxfp4(
     weight_scale: float = 1.0,
     out: torch.Tensor | None = None,
     out_offsets: torch.Tensor | None = None,
+    block_max: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Paged MQA logits of ``q``'s rows (see the module docstring); returns ``out``.
+
+    ``block_max`` (Prefill mode, gfx950 only): fp32, also gets each row's max of every 8 keys,
+    row r's at ``(r's out offset) // 8 + r`` (keys past the row's end not counted), for a two-level
+    top-k; at least ``out.numel() // 8 + rows + 2`` floats.
 
     ``out=None`` allocates ``[rows, max_seq_len]`` fp32 filled with ``-inf`` (pass one to avoid a
     per-call allocation; pre-fill it only if something reads past the windows). With
@@ -991,6 +996,16 @@ def mqa_logits_mxfp4(
         _build(cfg, buf, query_start_loc, row_ends)
         mode, cta_info, grid = TABLE, buf.cta_info, buf.num_ctas
 
+    if block_max is not None:
+        if mode != PREFILL or cfg.arch != GFX950:
+            raise ValueError(f"block_max is written in gfx950 Prefill mode only, not mode {mode}")
+        if (
+            block_max.dtype != torch.float32
+            or not block_max.is_contiguous()
+            or block_max.numel() < out.numel() // 8 + rows + 2
+        ):
+            raise ValueError("block_max must be contiguous fp32 of out.numel() // 8 + rows + 2")
+        cta_info = block_max  # the Prefill kernel reads no schedule: the slot carries it
     _mqa_logits_mxfp4_launch(
         q,
         q_scale,

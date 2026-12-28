@@ -61,6 +61,12 @@ void rows_kernel(mqa_logits_mxfp4_kargs k) {
     const int*  p_out_offs = k.ptr_out_offsets;
     int   stride_out   = k.out_stride;
     float weight_scale = k.weight_scale;
+    // Prefill only, opt-in: ptr_cta_info (read by Table mode only) carries a buffer the kernel also
+    // writes each row's 8-key block maxima to, row r's at its out offset / 8 + r (a two-level top-k
+    // picks its blocks from them instead of reading the whole row twice). Null: not written.
+    float* p_bm = SCHED == SCHED_PREFILL ? reinterpret_cast<float*>(
+                                               const_cast<opus_mqa_cta_record*>(k.ptr_cta_info))
+                                         : nullptr;
     int   bt_stride    = k.bt_stride;
     int   tpb_shift    = k.tpb_shift;
     mqa_sched_args sa(k);
@@ -68,6 +74,7 @@ void rows_kernel(mqa_logits_mxfp4_kargs k) {
     pin_sgpr(p_q); pin_sgpr(p_q_scale); pin_sgpr(p_kv); pin_sgpr(p_kv_scale);
     pin_sgpr(p_bt); pin_sgpr(p_weights); pin_sgpr(p_out); pin_sgpr(p_out_offs);
     pin_sgpr(stride_out); pin_sgpr(weight_scale); pin_sgpr(bt_stride); pin_sgpr(tpb_shift);
+    pin_sgpr(p_bm);
 
     const int tid  = opus::thread_id_x();
     const int lane = SW == 1 ? tid : tid % T::WAVE_SIZE;
@@ -94,6 +101,10 @@ void rows_kernel(mqa_logits_mxfp4_kargs k) {
     float    w_bc[R];
     D_OUT*   out_ptr[R];
     unsigned out_bytes[R];
+    float*   bm_ptr[R];   // the row's block maxima (p_bm only), and their bytes
+    unsigned bm_bytes[R];
+    // lane 8 b stores block b of the tile; the other lanes' offsets fall past any row's bound
+    const int bm_lane = (lane & 7) == 0 ? lane >> 3 : (1 << 28);
     const int w_slot = lane % 16, w_group = lane / 32;
     const int w_head = (w_slot / 4) * 8 + w_group * 4 + w_slot % 4;   // C row of slot w_slot
     opus::static_for<R>([&](auto rc) {
@@ -117,6 +128,9 @@ void rows_kernel(mqa_logits_mxfp4_kargs k) {
         w_bc[r] = (float)opus::load<1>(g_w, w_head)[0] * weight_scale;
         out_ptr[r]   = row_out<T>(p_out, p_out_offs, stride_out, row);
         out_bytes[r] = (unsigned)(end > 0 ? end : 0) * (unsigned)sizeof(D_OUT);
+        bm_ptr[r]    = p_bm + ((out_ptr[r] - p_out) >> 3) + row;
+        bm_bytes[r]  = (unsigned)(((end > 0 ? end : 0) + 7) / 8) * (unsigned)sizeof(float);
+        pin_sgpr(bm_ptr[r]); pin_sgpr(bm_bytes[r]);
     });
 
     // ---- the KV walk ----
@@ -207,8 +221,28 @@ void rows_kernel(mqa_logits_mxfp4_kargs k) {
         const float logit = std::bit_cast<float>(x[0]) + std::bit_cast<float>(x[1]);
         auto g_out = opus::make_gmem(out_ptr[r], out_bytes[r]);
         g_out.template store<1>(logit, (chunk_start + t) * TK + lane);
+        if constexpr (SCHED == SCHED_PREFILL) {
+            if (p_bm != nullptr) {   // wave-uniform
+                // the max of lanes 8 b .. 8 b + 7: two quad swaps, then the half-row mirror, 3
+                // DPP VALU a tile (the kernel is VALU-bound). asm: as compiled, each max quiets
+                // NaNs and moves the DPP source apart (8 VALU). The row's last block counts keys
+                // past its end: its reader recomputes that one. The store's bound drops whole
+                // blocks past the end and the lanes that lead no block.
+                const int tile = chunk_start + t;
+                float m = logit;
+                asm("s_nop 1\n\t"
+                    "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+                    "s_nop 1\n\t"
+                    "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n\t"
+                    "s_nop 1\n\t"
+                    "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf"
+                    : "+v"(m));
+                // the row's buffer from its start (uniform: no waterfall), the tile's blocks by offset
+                auto g_bm = opus::make_gmem(bm_ptr[r], bm_bytes[r]);
+                g_bm.template store<1>(m, tile * (TK / 8) + bm_lane);
+            }
+        }
     };
-
     // Item `it` of tile x, k-tile kt, into acc[it % 2].
     auto mfma_item = [&](const kv_tile& x, auto itc, auto ktc) {
         constexpr int it = decltype(itc)::value, kt = decltype(ktc)::value;
