@@ -710,7 +710,9 @@ void mqa_logits_mxfp4_launch(int64_t q,
     k.ptr_out_offsets     = reinterpret_cast<const int*>(out_offsets);
     k.ptr_query_start_loc = reinterpret_cast<const int*>(query_start_loc);
     k.ptr_row_ends        = reinterpret_cast<const int*>(row_ends);
-    k.ptr_cta_info        = mode == ol::SCHED_TABLE
+    // Table: the schedule records. Prefill: an optional block-max buffer (mqa_logits_mxfp4's
+    // block_max), which no schedule-free mode reads otherwise.
+    k.ptr_cta_info        = mode == ol::SCHED_TABLE || mode == ol::SCHED_PREFILL
                                 ? reinterpret_cast<const opus_mqa_cta_record*>(cta_info)
                                 : nullptr;
     k.bt_stride           = bt_stride;
